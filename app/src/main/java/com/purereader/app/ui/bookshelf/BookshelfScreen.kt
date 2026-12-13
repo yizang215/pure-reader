@@ -184,8 +184,9 @@ fun BookshelfScreen(
             list.sortedWith { a, b -> NaturalSortComparator.compare(a.name, b.name) }
         }
     }
-    val directBooksByGroup = remember(books, sortMode) {
-        books.groupBy { it.groupId }.mapValues { (_, list) -> sortBooks(list) }
+    val directBooksByGroup = remember(books, groupMap, sortMode) {
+        books.groupBy { if (it.groupId.isBlank() || it.groupId !in groupMap) "" else it.groupId }
+            .mapValues { (_, list) -> sortBooks(list) }
     }
 
     // 若当前选中的文件夹被外部删除/解散，安全回退到顶层
@@ -974,8 +975,8 @@ private fun FolderGridCard(
                 .fillMaxWidth()
                 .aspectRatio(0.72f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                .background(Color(0xFFEAE3D7))
+                .border(1.dp, Color(0xFFBCA992).copy(alpha = 0.6f), RoundedCornerShape(10.dp))
                 .padding(7.dp)
         ) {
             Column(
@@ -991,20 +992,30 @@ private fun FolderGridCard(
                     ) {
                         for (colIdx in 0 until 2) {
                             val b = previews.getOrNull(rowIdx * 2 + colIdx)
+                            val thumbBmp = remember(b?.coverPath) {
+                                b?.coverPath?.let { CoverBitmapCache.getOrLoad(it) }
+                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
                                     .clip(RoundedCornerShape(4.dp))
                                     .background(
-                                        if (b != null) Color(b.coverColor)
-                                        else MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
+                                        if (b != null) Color(0xFF957456)
+                                        else Color(0xFFF6F1E8).copy(alpha = 0.7f)
                                     )
                             ) {
-                                if (b != null) {
+                                if (thumbBmp != null) {
+                                    Image(
+                                        bitmap = thumbBmp.asImageBitmap(),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else if (b != null) {
                                     Text(
                                         text = b.title,
-                                        color = Color(0xFFF7F4EC),
+                                        color = Color(0xFFFCF7EE),
                                         fontSize = 7.sp,
                                         lineHeight = 9.sp,
                                         maxLines = 2,
@@ -1148,15 +1159,15 @@ private fun BookGridCard(
             BookCoverArt(book = book, modifier = Modifier.fillMaxSize())
 
             Surface(
-                color = Color.Black.copy(alpha = 0.58f),
+                color = Color(0x73302014),
                 shape = RoundedCornerShape(4.dp),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .align(Alignment.BottomEnd)
                     .padding(6.dp)
             ) {
                 Text(
                     text = book.format.label,
-                    color = Color.White,
+                    color = Color(0xFFFAF4EB),
                     fontSize = 10.sp,
                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                 )
@@ -1310,39 +1321,47 @@ fun BookCoverArt(book: BookEntity, modifier: Modifier = Modifier) {
             modifier = modifier
         )
     } else {
-        val baseColor = Color(book.coverColor)
+        // 统一素雅暖木色封面（无真实封面时保持整洁书脊感）
         Box(
             modifier = modifier.background(
-                Brush.linearGradient(
-                    colors = listOf(baseColor, baseColor.copy(alpha = 0.82f))
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFF9C7B5C), Color(0xFF846448))
                 )
             )
         ) {
+            // 左侧深胡桃木书脊压痕
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(9.dp)
-                    .background(Color.Black.copy(alpha = 0.16f))
+                    .background(Color(0xFF6B4F37))
+            )
+            // 内页精致细线框
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 13.dp, end = 6.dp, top = 7.dp, bottom = 7.dp)
+                    .border(0.6.dp, Color(0x38F6EBD8), RoundedCornerShape(3.dp))
             )
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 15.dp, end = 10.dp, top = 14.dp, bottom = 12.dp),
+                    .padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 22.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = book.title,
-                    color = Color(0xFFF7F4EC),
+                    color = Color(0xFFFCF7EE),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    lineHeight = 17.sp,
+                    lineHeight = 18.sp,
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (book.author.isNotBlank()) {
                     Text(
                         text = book.author,
-                        color = Color(0xFFE5DFD2),
+                        color = Color(0xFFE7D8C2),
                         fontSize = 10.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis

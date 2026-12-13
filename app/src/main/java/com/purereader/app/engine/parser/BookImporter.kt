@@ -38,14 +38,10 @@ class BookImporter(
     )
 
     companion object {
-        private val COVER_COLORS = listOf(
-            0xFF3A5A4A, 0xFF4A5D75, 0xFF6B4C3B, 0xFF544B6E,
-            0xFF3E6670, 0xFF7A4B56, 0xFF4F6642, 0xFF5D534A
-        )
+        private const val DEFAULT_WOOD_COVER_COLOR = 0xFF9C7B5C
 
-        fun pickCoverColor(seed: String): Long {
-            val idx = abs(seed.hashCode()) % COVER_COLORS.size
-            return COVER_COLORS[idx]
+        fun pickCoverColor(@Suppress("UNUSED_PARAMETER") seed: String): Long {
+            return DEFAULT_WOOD_COVER_COLOR
         }
 
         fun sha256Of(file: File): String {

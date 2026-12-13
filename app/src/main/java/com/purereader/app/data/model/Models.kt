@@ -98,7 +98,7 @@ data class BookEntity(
     val fileSize: Long,
     val encoding: String = "UTF-8",
     val coverPath: String = "",
-    val coverColor: Long = 0xFF3A5A4A,
+    val coverColor: Long = 0xFF9C7B5C,
     val groupId: String = "",
     val totalChapters: Int = 0,
     val totalChars: Long = 0,
