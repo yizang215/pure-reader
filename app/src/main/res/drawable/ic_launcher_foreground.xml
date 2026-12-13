@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 极简纸页与书脊徽标 -->
+    <path
+        android:fillColor="#FAF7F0"
+        android:pathData="M31,26h38c3.3,0 6,2.7 6,6v44c0,3.3 -2.7,6 -6,6H31c-2.2,0 -4,-1.8 -4,-4V30C27,27.8 28.8,26 31,26z" />
+    <path
+        android:fillColor="#E3D9C6"
+        android:pathData="M27,30c0,-2.2 1.8,-4 4,-4h5v56h-5c-2.2,0 -4,-1.8 -4,-4V30z" />
+    <path
+        android:fillColor="#C66B44"
+        android:pathData="M58,26h10v22l-5,-4l-5,4z" />
+    <path
+        android:fillColor="#4D5B53"
+        android:pathData="M41,42h13v2.6H41zM41,50h26v2.6H41zM41,58h26v2.6H41zM41,66h18v2.6H41z" />
+</vector>

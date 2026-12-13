@@ -1,0 +1,27 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+captures/
+.navigation/
+
+# IDE & local environment
+.idea/
+*.iml
+local.properties
+
+# Keystore & signing secrets (never commit private keys)
+keystore/
+*.jks
+*.keystore
+
+# Build outputs & verification screenshots
+output/
+verify/*.png
+*.apk
+*.aab
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.log
