@@ -12,11 +12,13 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.BatteryManager
+import android.os.Build
 import android.text.TextPaint
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.animation.DecelerateInterpolator
 import android.widget.Scroller
 import com.purereader.app.data.model.PageTurnMode
@@ -87,6 +89,39 @@ class ReaderPageView(context: Context) : View(context) {
 
     private var lastContentW = -1
     private var lastContentH = -1
+    private var stableCutoutTopPx = 0
+    private var hasRenderedValidPage = false
+    private var lastDrawnBgColor = 0
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        refreshStableCutout(rootWindowInsets)
+    }
+
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        refreshStableCutout(insets)
+        return super.onApplyWindowInsets(insets)
+    }
+
+    private fun refreshStableCutout(insets: WindowInsets?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && insets != null) {
+            val cutoutTop = insets.displayCutout?.safeInsetTop ?: 0
+            if (cutoutTop > stableCutoutTopPx) {
+                stableCutoutTopPx = cutoutTop
+                currDirty = true
+                altDirty = true
+                if (width > 0 && height > 0) {
+                    val (cw, ch) = computeContentMetrics(config, width, height)
+                    if (cw != lastContentW || ch != lastContentH) {
+                        lastContentW = cw
+                        lastContentH = ch
+                        onViewportChanged?.invoke(cw, ch)
+                    }
+                    invalidate()
+                }
+            }
+        }
+    }
 
     fun updateState(
         config: ReaderConfig,
@@ -126,7 +161,7 @@ class ReaderPageView(context: Context) : View(context) {
         val padH = (cfg.marginHorizontalDp * d).toInt()
         val headerReserve = if (cfg.showHeaderFooter) (24 * d).toInt() else 0
         val footerReserve = if (cfg.showHeaderFooter) (24 * d).toInt() else 0
-        val padT = (cfg.marginTopDp * d).toInt() + headerReserve
+        val padT = stableCutoutTopPx + (cfg.marginTopDp * d).toInt() + headerReserve
         val padB = (cfg.marginBottomDp * d).toInt() + footerReserve
         return (w - padH * 2).coerceAtLeast(32) to (h - padT - padB).coerceAtLeast(32)
     }
@@ -169,7 +204,15 @@ class ReaderPageView(context: Context) : View(context) {
             altDirty = true
         }
         if (currDirty) {
-            currBitmap?.let { drawPageToCanvas(Canvas(it), currData) }
+            val bgInt = config.activeBgColor.toInt()
+            val shouldSkipTransientBlank = currData?.page == null && hasRenderedValidPage && lastDrawnBgColor == bgInt
+            if (!shouldSkipTransientBlank) {
+                currBitmap?.let { drawPageToCanvas(Canvas(it), currData) }
+                if (currData?.page != null) {
+                    hasRenderedValidPage = true
+                    lastDrawnBgColor = bgInt
+                }
+            }
             currDirty = false
         }
         val needNext = dragDirection >= 0
@@ -196,7 +239,7 @@ class ReaderPageView(context: Context) : View(context) {
         val padH = config.marginHorizontalDp * d
         val headerReserve = if (config.showHeaderFooter) 24f * d else 0f
         val footerReserve = if (config.showHeaderFooter) 24f * d else 0f
-        val padT = config.marginTopDp * d + headerReserve
+        val padT = stableCutoutTopPx + config.marginTopDp * d + headerReserve
         val padB = config.marginBottomDp * d + footerReserve
         val contentW = (width - padH * 2f).coerceAtLeast(32f)
 
@@ -204,7 +247,7 @@ class ReaderPageView(context: Context) : View(context) {
         if (config.showHeaderFooter) {
             metaPaint.color = subColor
             metaPaint.textSize = 11.5f * resources.displayMetrics.scaledDensity
-            val headerY = (config.marginTopDp * d * 0.55f + 13f * d).coerceAtLeast(16f * d)
+            val headerY = (stableCutoutTopPx + config.marginTopDp * d * 0.55f + 13f * d).coerceAtLeast(stableCutoutTopPx + 16f * d)
             val truncatedHeader = ellipsizeText(data.headerTitle, metaPaint, contentW)
             canvas.drawText(truncatedHeader, padH, headerY, metaPaint)
 
@@ -589,6 +632,25 @@ class ReaderPageView(context: Context) : View(context) {
             val dir = pendingSwitchDir
             pendingSwitchDir = 0
             dragDirection = 0
+
+            val targetData = when {
+                dir > 0 -> nextData
+                dir < 0 -> prevData
+                else -> null
+            }
+            if (dir != 0 && targetData != null && currBitmap != null && altBitmap != null && altForNext == (dir > 0)) {
+                val tmp = currBitmap
+                currBitmap = altBitmap
+                altBitmap = tmp
+                currData = targetData
+                currDirty = false
+                altDirty = true
+                if (targetData.page != null) {
+                    hasRenderedValidPage = true
+                    lastDrawnBgColor = config.activeBgColor.toInt()
+                }
+            }
+
             if (dir > 0) onRequestNextPage?.invoke()
             else if (dir < 0) onRequestPrevPage?.invoke()
             invalidate()

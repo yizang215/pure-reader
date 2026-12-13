@@ -3,6 +3,7 @@ package com.purereader.app.ui.reader
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.view.WindowManager
@@ -139,6 +140,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class ReaderHudPanel {
@@ -216,8 +218,8 @@ fun ReaderScreen(
         }
     }
 
-    // 窗口属性：常亮、亮度、沉浸式全屏
-    DisposableEffect(config.keepScreenOn, config.followSystemBrightness, config.manualBrightness, config.fullScreenImmersive, hudVisible) {
+    // 窗口属性拆分：A) 仅控制常亮与亮度（不随 hudVisible 变动重设 win.attributes）
+    DisposableEffect(config.keepScreenOn, config.followSystemBrightness, config.manualBrightness) {
         val win = activity?.window
         if (win != null) {
             if (config.keepScreenOn) win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -230,7 +232,14 @@ fun ReaderScreen(
                 config.manualBrightness.coerceIn(0.03f, 1f)
             }
             win.attributes = lp
+        }
+        onDispose { }
+    }
 
+    // 窗口属性拆分：B) 仅切换 Edge-to-Edge 系统栏显隐与图标深浅色（不改变视口大小）
+    DisposableEffect(config.fullScreenImmersive, hudVisible, config.isDarkTheme) {
+        val win = activity?.window
+        if (win != null) {
             val controller = WindowCompat.getInsetsController(win, win.decorView)
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (config.fullScreenImmersive && !hudVisible) {
@@ -239,6 +248,7 @@ fun ReaderScreen(
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
             controller.isAppearanceLightStatusBars = !config.isDarkTheme
+            controller.isAppearanceLightNavigationBars = !config.isDarkTheme
         }
         onDispose { }
     }
@@ -254,6 +264,9 @@ fun ReaderScreen(
                 win.attributes = lp
                 val controller = WindowCompat.getInsetsController(win, win.decorView)
                 controller.show(WindowInsetsCompat.Type.systemBars())
+                val isNightUi = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                controller.isAppearanceLightStatusBars = !isNightUi
+                controller.isAppearanceLightNavigationBars = !isNightUi
             }
         }
     }
@@ -284,19 +297,19 @@ fun ReaderScreen(
             "${contentW}x${contentH}_${chapters.size}"
     }
 
-    // 分页加载当前及相邻章节
+    var cachedSignature by remember(book.id) { mutableStateOf("") }
+
+    // 分页加载当前及相邻章节：仅在签名真正改变时在后台算完新当前章后原子替换，切章不清空缓存
     LaunchedEffect(currentChapterIdx, paginationSignature) {
         if (chapters.isEmpty() || contentW <= 0 || contentH <= 0) return@LaunchedEffect
-        paginatedCache.clear()
 
-        suspend fun ensureChapterPaginated(idx: Int): PaginatedChapter? {
+        suspend fun paginateChapter(idx: Int): PaginatedChapter? {
             if (idx !in chapters.indices) return null
-            paginatedCache[idx]?.let { return it }
             val ch = chapters[idx]
             val raw = rawChapterCache[idx] ?: repo.loadChapterText(currentBook, ch).also {
                 rawChapterCache[idx] = it
             }
-            val paged = withContext(Dispatchers.Default) {
+            return withContext(Dispatchers.Default) {
                 TextPaginator.paginate(
                     context = context,
                     book = currentBook,
@@ -309,17 +322,34 @@ fun ReaderScreen(
                     contentHeightPx = contentH
                 )
             }
-            paginatedCache[idx] = paged
-            return paged
         }
 
-        val curPaged = ensureChapterPaginated(currentChapterIdx)
-        if (curPaged != null) {
-            currentPageIdx = curPaged.findPageForCharOffset(anchorCharOffset)
+        if (cachedSignature != paginationSignature) {
+            val newCur = paginateChapter(currentChapterIdx)
+            paginatedCache.clear()
+            if (newCur != null) {
+                paginatedCache[currentChapterIdx] = newCur
+                currentPageIdx = newCur.findPageForCharOffset(anchorCharOffset)
+            }
+            cachedSignature = paginationSignature
+        } else {
+            val curPaged = paginatedCache[currentChapterIdx] ?: paginateChapter(currentChapterIdx)?.also {
+                paginatedCache[currentChapterIdx] = it
+            }
+            if (curPaged != null) {
+                currentPageIdx = curPaged.findPageForCharOffset(anchorCharOffset)
+            }
+            val staleKeys = paginatedCache.keys.filter { abs(it - currentChapterIdx) > 3 }
+            staleKeys.forEach { paginatedCache.remove(it) }
         }
-        // 预加载前后章
-        ensureChapterPaginated(currentChapterIdx - 1)
-        ensureChapterPaginated(currentChapterIdx + 1)
+
+        // 预加载前后章（若尚未在缓存中）
+        if (currentChapterIdx - 1 in chapters.indices && paginatedCache[currentChapterIdx - 1] == null) {
+            paginateChapter(currentChapterIdx - 1)?.let { paginatedCache[currentChapterIdx - 1] = it }
+        }
+        if (currentChapterIdx + 1 in chapters.indices && paginatedCache[currentChapterIdx + 1] == null) {
+            paginateChapter(currentChapterIdx + 1)?.let { paginatedCache[currentChapterIdx + 1] = it }
+        }
     }
 
     // 滚动模式加载当前章原文
@@ -435,21 +465,34 @@ fun ReaderScreen(
         }
     }
 
-    // 构造 prev/curr/next 渲染数据
+    // 构造 prev/curr/next 渲染数据（在跨多章跳转短时分页期间保留上一有效页，避免空白闪现）
     val curChap = chapters.getOrNull(currentChapterIdx)
     val curPaged = paginatedCache[currentChapterIdx]
     val curPageObj = curPaged?.pages?.getOrNull(currentPageIdx)
+    var lastValidRenderData by remember(book.id) { mutableStateOf<ReaderPageView.PageRenderData?>(null) }
 
-    val currentRenderData = remember(curChap, curPaged, curPageObj, currentPageIdx, chapters.size) {
-        val totalPages = curPaged?.pages?.size ?: 1
-        val pct = computeGlobalProgress(currentChapterIdx, curPageObj?.startCharOffset ?: anchorCharOffset)
-        ReaderPageView.PageRenderData(
-            page = curPageObj,
-            headerTitle = if (currentChapterIdx == 0) currentBook.title else (curChap?.title ?: currentBook.title),
-            pageInChapterText = "第 ${currentPageIdx + 1}/$totalPages 页",
-            globalProgressText = String.format(Locale.US, "%.1f%%", pct),
-            emptyHint = if (chapters.isEmpty()) "正在解析章节…" else "正在排版…"
-        )
+    val currentRenderData = remember(curChap, curPaged, curPageObj, currentPageIdx, chapters.size, lastValidRenderData) {
+        if (curPageObj != null) {
+            val totalPages = curPaged.pages.size.coerceAtLeast(1)
+            val pct = computeGlobalProgress(currentChapterIdx, curPageObj.startCharOffset)
+            val fresh = ReaderPageView.PageRenderData(
+                page = curPageObj,
+                headerTitle = if (currentChapterIdx == 0) currentBook.title else (curChap?.title ?: currentBook.title),
+                pageInChapterText = "第 ${currentPageIdx + 1}/$totalPages 页",
+                globalProgressText = String.format(Locale.US, "%.1f%%", pct),
+                emptyHint = ""
+            )
+            lastValidRenderData = fresh
+            fresh
+        } else {
+            lastValidRenderData ?: ReaderPageView.PageRenderData(
+                page = null,
+                headerTitle = if (currentChapterIdx == 0) currentBook.title else (curChap?.title ?: currentBook.title),
+                pageInChapterText = "第 1/1 页",
+                globalProgressText = String.format(Locale.US, "%.1f%%", computeGlobalProgress(currentChapterIdx, anchorCharOffset)),
+                emptyHint = if (chapters.isEmpty()) "正在解析章节…" else "正在排版…"
+            )
+        }
     }
 
     val prevRenderData = remember(currentChapterIdx, currentPageIdx, curPaged, paginatedCache[currentChapterIdx - 1]) {
