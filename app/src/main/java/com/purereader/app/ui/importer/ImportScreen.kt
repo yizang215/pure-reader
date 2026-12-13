@@ -48,7 +48,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,19 +73,20 @@ import java.io.File
 @Composable
 fun ImportScreen(
     existingHashes: Set<String>,
-    onImportUris: suspend (List<Uri>) -> String,
-    onImportFolderTree: suspend (Uri, Boolean, (Int, Int, String) -> Unit) -> String,
-    onImportLocalFiles: suspend (List<File>, Boolean) -> String,
+    isImporting: Boolean,
+    importProgressRatio: Float,
+    importProgressText: String,
+    statusBanner: String?,
+    onClearStatusBanner: () -> Unit,
+    onImportUris: (List<Uri>) -> Unit,
+    onImportFolderTree: (Uri, Boolean) -> Unit,
+    onImportLocalFiles: (List<File>, Boolean) -> Unit,
     onDoneNavigateBookshelf: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var statusBanner by remember { mutableStateOf<String?>(null) }
-    var isImporting by remember { mutableStateOf(false) }
-    var folderProgressRatio by remember { mutableFloatStateOf(0f) }
-    var folderProgressText by remember { mutableStateOf("") }
-    var splitSubfoldersAsGroups by remember { mutableStateOf(false) }
+    var preserveHierarchy by remember { mutableStateOf(true) }
 
     var isScanning by remember { mutableStateOf(false) }
     var scanProgressText by remember { mutableStateOf("") }
@@ -101,13 +101,7 @@ fun ImportScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            scope.launch {
-                isImporting = true
-                statusBanner = "正在智能识别编码与章节，请稍候…"
-                val msg = onImportUris(uris)
-                statusBanner = msg
-                isImporting = false
-            }
+            onImportUris(uris)
         }
     }
 
@@ -115,19 +109,7 @@ fun ImportScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
         if (treeUri != null) {
-            scope.launch {
-                isImporting = true
-                folderProgressRatio = 0f
-                folderProgressText = "正在读取文件夹目录…"
-                statusBanner = null
-                val msg = onImportFolderTree(treeUri, splitSubfoldersAsGroups) { done, total, name ->
-                    folderProgressRatio = if (total > 0) done.toFloat() / total else 0f
-                    folderProgressText = "正在导入 ($done/$total)：$name"
-                }
-                statusBanner = msg
-                folderProgressText = ""
-                isImporting = false
-            }
+            onImportFolderTree(treeUri, preserveHierarchy)
         }
     }
 
@@ -151,7 +133,7 @@ fun ImportScreen(
                     Column {
                         Text("智能导入", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
                         Text(
-                            "支持整夹导入建分类 · TXT / EPUB / PDF / MD / HTML / FB2",
+                            "支持嵌套文件夹树导入 · TXT / EPUB / PDF / MD / HTML / FB2",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -185,7 +167,10 @@ fun ImportScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = onDoneNavigateBookshelf) {
+                            TextButton(onClick = {
+                                onClearStatusBanner()
+                                onDoneNavigateBookshelf()
+                            }) {
                                 Text("去书架")
                             }
                         }
@@ -193,7 +178,7 @@ fun ImportScreen(
                 }
             }
 
-            // 方式一：按文件夹整夹导入（自动建书架分类，无需额外存储权限）
+            // 方式一：按文件夹整夹导入（默认保留多级嵌套文件夹树）
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
@@ -208,14 +193,14 @@ fun ImportScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                "按文件夹整夹导入（自动建分类）",
+                                "按文件夹整夹导入（保留嵌套结构）",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "特别适合多卷/分部小说放在同一文件夹的情况。无需额外存储权限，选中文件夹后将自动按数字顺序导入全部书籍，并在书架建立同名文件夹分类。",
+                            "支持文件夹套文件夹套小说！选中任意目录后，自动按数字顺序导入，并在书架原样还原多级嵌套文件夹。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -226,29 +211,33 @@ fun ImportScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("子文件夹各自建独立分类", style = MaterialTheme.typography.bodySmall)
+                                Text("保留多级嵌套文件夹结构", style = MaterialTheme.typography.bodySmall)
                                 Text(
-                                    if (splitSubfoldersAsGroups) "开启：按每个子目录名分别建书架文件夹"
-                                    else "关闭：将夹内所有电子书统一归入所选文件夹",
+                                    if (preserveHierarchy) "开启：完整保留 文件夹 → 子文件夹 → 小说 嵌套层级"
+                                    else "关闭：扁平合并至所选单个文件夹",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Switch(
-                                checked = splitSubfoldersAsGroups,
-                                onCheckedChange = { splitSubfoldersAsGroups = it }
+                                checked = preserveHierarchy,
+                                onCheckedChange = { preserveHierarchy = it }
                             )
                         }
 
-                        if (isImporting && folderProgressText.isNotEmpty()) {
+                        if (isImporting && importProgressText.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { folderProgressRatio.coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            if (importProgressRatio > 0f) {
+                                LinearProgressIndicator(
+                                    progress = { importProgressRatio.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                folderProgressText,
+                                importProgressText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
@@ -262,13 +251,13 @@ fun ImportScreen(
                             onClick = { folderPickerLauncher.launch(null) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (isImporting) "正在整夹导入…" else "选择手机文件夹并自动分类导入")
+                            Text(if (isImporting) "正在导入中（切换页面不中断）…" else "选择手机文件夹并按层级导入")
                         }
                     }
                 }
             }
 
-            // 方式二：系统文件选择器（零权限直选单本/多本）
+            // 方式二：系统文件选择器
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
@@ -297,9 +286,7 @@ fun ImportScreen(
                         Spacer(Modifier.height(12.dp))
                         OutlinedButton(
                             enabled = !isImporting,
-                            onClick = {
-                                safLauncher.launch(arrayOf("*/*"))
-                            },
+                            onClick = { safLauncher.launch(arrayOf("*/*")) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("打开文件管理器选择书籍")
@@ -412,7 +399,6 @@ fun ImportScreen(
                                             .map { it.file.absolutePath }
                                             .toSet()
                                         isScanning = false
-                                        statusBanner = "扫描完成：发现 ${found.size} 本候选电子书"
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
@@ -463,19 +449,14 @@ fun ImportScreen(
                                 Button(
                                     enabled = selectedPaths.isNotEmpty() && !isImporting,
                                     onClick = {
-                                        scope.launch {
-                                            isImporting = true
-                                            val files = candidates
-                                                .filter { it.file.absolutePath in selectedPaths }
-                                                .map { it.file }
-                                            val msg = onImportLocalFiles(files, autoGroupScannedByFolder)
-                                            statusBanner = msg
-                                            candidates = candidates.map {
-                                                if (it.file.absolutePath in selectedPaths) it.copy(alreadyImported = true) else it
-                                            }
-                                            selectedPaths = emptySet()
-                                            isImporting = false
+                                        val files = candidates
+                                            .filter { it.file.absolutePath in selectedPaths }
+                                            .map { it.file }
+                                        onImportLocalFiles(files, autoGroupScannedByFolder)
+                                        candidates = candidates.map {
+                                            if (it.file.absolutePath in selectedPaths) it.copy(alreadyImported = true) else it
                                         }
+                                        selectedPaths = emptySet()
                                     }
                                 ) {
                                     Text("批量导入")
@@ -488,7 +469,7 @@ fun ImportScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("导入时按所在文件夹自动建书架分类", style = MaterialTheme.typography.bodySmall)
+                            Text("导入时按嵌套文件夹结构自动建书架分类", style = MaterialTheme.typography.bodySmall)
                             Switch(
                                 checked = autoGroupScannedByFolder,
                                 onCheckedChange = { autoGroupScannedByFolder = it }

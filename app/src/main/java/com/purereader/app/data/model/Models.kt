@@ -83,7 +83,8 @@ enum class BookshelfSortMode(val label: String) {
 data class BookGroupEntity(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    val parentId: String = ""
 )
 
 data class BookEntity(

@@ -1,13 +1,15 @@
 package com.purereader.app.ui.bookshelf
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,38 +22,45 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.Sort
+import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Sort
-import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -65,6 +74,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +87,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,6 +99,29 @@ import com.purereader.app.engine.parser.NaturalSortComparator
 import java.io.File
 import java.util.Locale
 
+private object CoverBitmapCache {
+    private val cache = object : LruCache<String, Bitmap>(64) {}
+
+    fun getOrLoad(path: String): Bitmap? {
+        if (path.isBlank()) return null
+        cache.get(path)?.let { return it }
+        val f = File(path)
+        if (!f.exists()) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > 300 || bounds.outHeight / sample > 420) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeFile(path, opts)
+            if (bmp != null) cache.put(path, bmp)
+            bmp
+        }.getOrNull()
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookshelfScreen(
@@ -96,15 +130,18 @@ fun BookshelfScreen(
     isGrid: Boolean,
     folderViewMode: Boolean,
     sortMode: BookshelfSortMode,
+    isBusyOperating: Boolean,
+    busyMessage: String,
     onToggleGrid: () -> Unit,
     onToggleFolderView: () -> Unit,
     onChangeSortMode: (BookshelfSortMode) -> Unit,
     onOpenBook: (BookEntity) -> Unit,
     onGoImport: () -> Unit,
-    onCreateGroup: (String) -> Unit,
-    onRenameGroup: (String, String) -> Unit,
-    onDeleteGroup: (String) -> Unit,
-    onMoveBooksToGroup: (List<String>, String) -> Unit,
+    onCreateGroup: (name: String, parentId: String) -> Unit,
+    onRenameGroup: (groupId: String, newName: String) -> Unit,
+    onDeleteGroupKeepBooks: (groupId: String) -> Unit,
+    onDeleteGroupWithBooks: (groupId: String) -> Unit,
+    onMoveBooksToGroup: (bookIds: List<String>, groupId: String) -> Unit,
     onRenameBook: (BookEntity, String, String) -> Unit,
     onDeleteBooks: (List<String>) -> Unit
 ) {
@@ -116,13 +153,16 @@ fun BookshelfScreen(
     var multiSelectMode by remember { mutableStateOf(false) }
     var selectedBookIds by remember { mutableStateOf(setOf<String>()) }
 
-    var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var createGroupParentId by remember { mutableStateOf<String?>(null) }
     var newGroupName by remember { mutableStateOf("") }
-    var renameGroupTarget by remember { mutableStateOf<BookGroupEntity?>(null) }
+    var manageGroupTarget by remember { mutableStateOf<BookGroupEntity?>(null) }
 
     var showMoveGroupDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf<BookEntity?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val gridState = rememberLazyGridState()
+    val listState = rememberLazyListState()
 
     fun sortBooks(list: List<BookEntity>): List<BookEntity> = when (sortMode) {
         BookshelfSortMode.RECENT_READ -> list.sortedWith { a, b ->
@@ -137,38 +177,138 @@ fun BookshelfScreen(
         BookshelfSortMode.PROGRESS -> list.sortedByDescending { it.progressPercent }
     }
 
-    val filteredBooks = remember(books, selectedGroupId, searchQuery, sortMode) {
-        val byGroup = when (selectedGroupId) {
-            "__ALL__" -> books
-            "__UNGROUPED__" -> books.filter { it.groupId.isBlank() }
-            else -> books.filter { it.groupId == selectedGroupId }
+    // 树索引结构一次性预计算
+    val groupMap = remember(groups) { groups.associateBy { it.id } }
+    val childrenGroupsByParent = remember(groups) {
+        groups.groupBy { it.parentId }.mapValues { (_, list) ->
+            list.sortedWith { a, b -> NaturalSortComparator.compare(a.name, b.name) }
         }
-        val byQuery = if (searchQuery.isBlank()) byGroup else {
-            val q = searchQuery.trim().lowercase()
-            byGroup.filter {
-                it.title.lowercase().contains(q) || it.author.lowercase().contains(q)
+    }
+    val directBooksByGroup = remember(books, sortMode) {
+        books.groupBy { it.groupId }.mapValues { (_, list) -> sortBooks(list) }
+    }
+
+    // 若当前选中的文件夹被外部删除/解散，安全回退到顶层
+    LaunchedEffect(groups, selectedGroupId) {
+        if (selectedGroupId != "__ALL__" && selectedGroupId != "__UNGROUPED__" && selectedGroupId !in groupMap) {
+            selectedGroupId = "__ALL__"
+        }
+    }
+
+    val subtreeBooksCache = remember(books, groups, sortMode) {
+        val memo = HashMap<String, List<BookEntity>>()
+        fun compute(gid: String, visited: MutableSet<String>): List<BookEntity> {
+            memo[gid]?.let { return it }
+            if (!visited.add(gid)) return emptyList()
+            val list = ArrayList<BookEntity>()
+            directBooksByGroup[gid]?.let { list.addAll(it) }
+            childrenGroupsByParent[gid]?.forEach { child ->
+                list.addAll(compute(child.id, visited))
+            }
+            val sorted = sortBooks(list)
+            memo[gid] = sorted
+            return sorted
+        }
+        groups.forEach { g -> compute(g.id, HashSet()) }
+        memo
+    }
+
+    val subtreeSubfolderCountCache = remember(groups) {
+        val memo = HashMap<String, Int>()
+        fun countSub(gid: String, visited: MutableSet<String>): Int {
+            memo[gid]?.let { return it }
+            if (!visited.add(gid)) return 0
+            val children = childrenGroupsByParent[gid].orEmpty()
+            var total = children.size
+            for (c in children) total += countSub(c.id, visited)
+            memo[gid] = total
+            return total
+        }
+        groups.forEach { g -> countSub(g.id, HashSet()) }
+        memo
+    }
+
+    // 扁平缩进文件夹列表（用于移动分组弹窗）
+    val indentedFolderPaths = remember(groups, childrenGroupsByParent) {
+        val out = mutableListOf<Pair<BookGroupEntity, String>>()
+        fun dfs(parentId: String, prefix: String, visited: MutableSet<String>) {
+            childrenGroupsByParent[parentId]?.forEach { g ->
+                if (visited.add(g.id)) {
+                    val full = if (prefix.isEmpty()) g.name else "$prefix / ${g.name}"
+                    out.add(g to full)
+                    dfs(g.id, full, visited)
+                }
             }
         }
-        sortBooks(byQuery)
+        dfs("", "", HashSet())
+        out
     }
 
-    val folderEntries = remember(books, groups, sortMode) {
-        groups.mapNotNull { g ->
-            val memberBooks = sortBooks(books.filter { it.groupId == g.id })
-            if (memberBooks.isEmpty()) null else g to memberBooks
+    val currentActiveGroup = groupMap[selectedGroupId]
+    val breadcrumbs = remember(currentActiveGroup, groupMap) {
+        val chain = mutableListOf<BookGroupEntity>()
+        var cur = currentActiveGroup
+        val seen = HashSet<String>()
+        while (cur != null && seen.add(cur.id)) {
+            chain.add(cur)
+            cur = if (cur.parentId.isNotBlank()) groupMap[cur.parentId] else null
+        }
+        chain.reversed()
+    }
+
+    // 计算当前视图中需要展示的文件夹列表和书籍列表
+    val isSearching = searchQuery.isNotBlank()
+    val visibleSubfolders: List<Pair<BookGroupEntity, List<BookEntity>>> = remember(
+        selectedGroupId, folderViewMode, isSearching, multiSelectMode, childrenGroupsByParent, subtreeBooksCache
+    ) {
+        if (isSearching || multiSelectMode) {
+            emptyList()
+        } else if (selectedGroupId == "__ALL__" && folderViewMode) {
+            childrenGroupsByParent[""].orEmpty().mapNotNull { g ->
+                val subBooks = subtreeBooksCache[g.id].orEmpty()
+                val subFolders = subtreeSubfolderCountCache[g.id] ?: 0
+                if (subBooks.isEmpty() && subFolders == 0) null else g to subBooks
+            }
+        } else if (currentActiveGroup != null) {
+            childrenGroupsByParent[currentActiveGroup.id].orEmpty().map { g ->
+                g to subtreeBooksCache[g.id].orEmpty()
+            }
+        } else {
+            emptyList()
         }
     }
-    val ungroupedBooks = remember(books, sortMode) {
-        sortBooks(books.filter { it.groupId.isBlank() })
-    }
-    val showFolderDeck = folderViewMode &&
-        selectedGroupId == "__ALL__" &&
-        searchQuery.isBlank() &&
-        !multiSelectMode &&
-        folderEntries.isNotEmpty()
 
-    val currentActiveGroup = remember(groups, selectedGroupId) {
-        groups.firstOrNull { it.id == selectedGroupId }
+    val visibleBooks: List<BookEntity> = remember(
+        books, selectedGroupId, folderViewMode, searchQuery, sortMode, directBooksByGroup, subtreeBooksCache
+    ) {
+        val base = when {
+            isSearching -> {
+                val scopeBooks = when (selectedGroupId) {
+                    "__ALL__" -> books
+                    "__UNGROUPED__" -> directBooksByGroup[""].orEmpty()
+                    else -> subtreeBooksCache[selectedGroupId].orEmpty()
+                }
+                val q = searchQuery.trim().lowercase()
+                sortBooks(scopeBooks.filter {
+                    it.title.lowercase().contains(q) || it.author.lowercase().contains(q)
+                })
+            }
+            selectedGroupId == "__ALL__" -> {
+                if (folderViewMode && visibleSubfolders.isNotEmpty()) {
+                    directBooksByGroup[""].orEmpty()
+                } else {
+                    sortBooks(books)
+                }
+            }
+            selectedGroupId == "__UNGROUPED__" -> directBooksByGroup[""].orEmpty()
+            else -> directBooksByGroup[selectedGroupId].orEmpty()
+        }
+        base
+    }
+
+    // 切换目录/视图模式时回到顶部，避免停留在空白位置
+    LaunchedEffect(selectedGroupId, isGrid, folderViewMode, searchQuery) {
+        if (isGrid) gridState.scrollToItem(0) else listState.scrollToItem(0)
     }
 
     BackHandler(enabled = multiSelectMode || selectedGroupId != "__ALL__") {
@@ -177,7 +317,10 @@ fun BookshelfScreen(
                 multiSelectMode = false
                 selectedBookIds = emptySet()
             }
-            selectedGroupId != "__ALL__" -> {
+            currentActiveGroup != null -> {
+                selectedGroupId = currentActiveGroup.parentId.ifBlank { "__ALL__" }
+            }
+            else -> {
                 selectedGroupId = "__ALL__"
             }
         }
@@ -198,13 +341,15 @@ fun BookshelfScreen(
                     },
                     actions = {
                         TextButton(onClick = {
-                            selectedBookIds = if (selectedBookIds.size == filteredBooks.size) {
+                            val allIds = visibleBooks.map { it.id }.toSet()
+                            selectedBookIds = if (allIds.isNotEmpty() && selectedBookIds.containsAll(allIds)) {
                                 emptySet()
                             } else {
-                                filteredBooks.map { it.id }.toSet()
+                                allIds
                             }
                         }) {
-                            Text(if (selectedBookIds.size == filteredBooks.size) "全不选" else "全选")
+                            val allIds = visibleBooks.map { it.id }.toSet()
+                            Text(if (allIds.isNotEmpty() && selectedBookIds.containsAll(allIds)) "全不选" else "全选")
                         }
                         if (selectedBookIds.size == 1) {
                             IconButton(onClick = {
@@ -218,10 +363,10 @@ fun BookshelfScreen(
                             enabled = selectedBookIds.isNotEmpty(),
                             onClick = { showMoveGroupDialog = true }
                         ) {
-                            Icon(Icons.Outlined.DriveFileMove, contentDescription = "移动分组")
+                            Icon(Icons.AutoMirrored.Outlined.DriveFileMove, contentDescription = "移动分组")
                         }
                         IconButton(
-                            enabled = selectedBookIds.isNotEmpty(),
+                            enabled = selectedBookIds.isNotEmpty() && !isBusyOperating,
                             onClick = { showDeleteConfirm = true }
                         ) {
                             Icon(Icons.Outlined.Delete, contentDescription = "删除")
@@ -237,7 +382,7 @@ fun BookshelfScreen(
                         Column {
                             Text("清阅书架", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
                             Text(
-                                "共 ${books.size} 本本地书籍 · 纯净离线",
+                                "共 ${books.size} 本本地书籍 · ${groups.size} 个文件夹",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -256,13 +401,13 @@ fun BookshelfScreen(
                         }
                         IconButton(onClick = onToggleGrid) {
                             Icon(
-                                if (isGrid) Icons.Outlined.ViewList else Icons.Outlined.GridView,
+                                if (isGrid) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
                                 contentDescription = "切换视图"
                             )
                         }
                         Box {
                             IconButton(onClick = { sortMenuOpen = true }) {
-                                Icon(Icons.Outlined.Sort, contentDescription = "排序方式")
+                                Icon(Icons.AutoMirrored.Outlined.Sort, contentDescription = "排序方式")
                             }
                             DropdownMenu(
                                 expanded = sortMenuOpen,
@@ -297,6 +442,20 @@ fun BookshelfScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            if (isBusyOperating) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (busyMessage.isNotBlank()) {
+                    Text(
+                        text = busyMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             if (searchVisible) {
                 OutlinedTextField(
                     value = searchQuery,
@@ -316,98 +475,129 @@ fun BookshelfScreen(
                 )
             }
 
-            // 分组芯片栏
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 4.dp),
+            // 顶层分类筛选芯片栏（LazyRow 避免大量分组引发测量溢出）
+            val topLevelGroups = childrenGroupsByParent[""].orEmpty()
+            val ungroupedCount = directBooksByGroup[""]?.size ?: 0
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilterChip(
-                    selected = selectedGroupId == "__ALL__",
-                    onClick = { selectedGroupId = "__ALL__" },
-                    label = { Text("全部 (${books.size})") }
-                )
-                val ungroupedCount = books.count { it.groupId.isBlank() }
-                FilterChip(
-                    selected = selectedGroupId == "__UNGROUPED__",
-                    onClick = { selectedGroupId = "__UNGROUPED__" },
-                    label = { Text("未分组 ($ungroupedCount)") }
-                )
-                groups.forEach { g ->
-                    val cnt = books.count { it.groupId == g.id }
+                item(key = "__ALL__") {
                     FilterChip(
-                        selected = selectedGroupId == g.id,
+                        selected = selectedGroupId == "__ALL__",
+                        onClick = { selectedGroupId = "__ALL__" },
+                        label = { Text("全部 (${books.size})") }
+                    )
+                }
+                item(key = "__UNGROUPED__") {
+                    FilterChip(
+                        selected = selectedGroupId == "__UNGROUPED__",
+                        onClick = { selectedGroupId = "__UNGROUPED__" },
+                        label = { Text("未分组 ($ungroupedCount)") }
+                    )
+                }
+                items(topLevelGroups, key = { it.id }) { g ->
+                    val cnt = subtreeBooksCache[g.id]?.size ?: 0
+                    val isAncestorOrSelf = breadcrumbs.any { it.id == g.id }
+                    FilterChip(
+                        selected = isAncestorOrSelf,
                         onClick = { selectedGroupId = g.id },
                         label = { Text("${g.name} ($cnt)") }
                     )
                 }
-                IconButton(
-                    onClick = { showCreateGroupDialog = true },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        Icons.Outlined.CreateNewFolder,
-                        contentDescription = "新建分组",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
+                item(key = "__ADD_GROUP__") {
+                    IconButton(
+                        onClick = { createGroupParentId = currentActiveGroup?.id ?: "" },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.CreateNewFolder,
+                            contentDescription = "新建文件夹",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
 
+            // 面包屑导航栏（当进入任意文件夹时展示完整层级路径）
             if (currentActiveGroup != null) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
-                            onClick = { selectedGroupId = "__ALL__" },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回全部书架", modifier = Modifier.size(18.dp))
-                        }
-                        Icon(
-                            Icons.Outlined.FolderOpen,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "${currentActiveGroup.name} · ${filteredBooks.size} 本",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = { renameGroupTarget = currentActiveGroup },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(Icons.Outlined.Edit, contentDescription = "重命名文件夹", modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(
                             onClick = {
-                                onDeleteGroup(currentActiveGroup.id)
-                                selectedGroupId = "__ALL__"
+                                selectedGroupId = currentActiveGroup.parentId.ifBlank { "__ALL__" }
                             },
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(32.dp)
                         ) {
-                            Icon(Icons.Outlined.Delete, contentDescription = "解散文件夹", modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = "返回上级",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "书架",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { selectedGroupId = "__ALL__" }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
+                            breadcrumbs.forEachIndexed { idx, crumb ->
+                                Icon(
+                                    Icons.Outlined.ChevronRight,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                val isLast = idx == breadcrumbs.lastIndex
+                                Text(
+                                    text = crumb.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (isLast) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isLast) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable(enabled = !isLast) { selectedGroupId = crumb.id }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { createGroupParentId = currentActiveGroup.id },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Outlined.CreateNewFolder, contentDescription = "新建子文件夹", modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = { manageGroupTarget = currentActiveGroup },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = "管理文件夹", modifier = Modifier.size(18.dp))
                         }
                     }
                 }
             }
 
-            if (filteredBooks.isEmpty()) {
+            if (visibleSubfolders.isEmpty() && visibleBooks.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -417,21 +607,22 @@ fun BookshelfScreen(
                         modifier = Modifier.padding(32.dp)
                     ) {
                         Icon(
-                            Icons.Outlined.MenuBook,
+                            Icons.AutoMirrored.Outlined.MenuBook,
                             contentDescription = null,
                             modifier = Modifier.size(64.dp),
                             tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
                         )
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            if (books.isEmpty()) "书架还没有书籍" else "当前筛选下没有书籍",
+                            if (books.isEmpty()) "书架还没有书籍" else "当前文件夹下没有书籍",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "支持从手机选择文件或一键扫描 TXT / EPUB / PDF / MD / HTML / FB2",
+                            "支持整文件夹嵌套导入，或一键扫描 TXT / EPUB / PDF / MD / HTML / FB2",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                         Spacer(Modifier.height(20.dp))
                         Button(onClick = onGoImport) {
@@ -443,167 +634,131 @@ fun BookshelfScreen(
                 }
             } else if (isGrid) {
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(minSize = 104.dp),
                     contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    if (showFolderDeck) {
-                        items(folderEntries, key = { "folder_${it.first.id}" }) { (group, memberBooks) ->
-                            FolderGridCard(
-                                group = group,
-                                books = memberBooks,
-                                onClick = { selectedGroupId = group.id },
-                                onLongClick = { renameGroupTarget = group }
-                            )
-                        }
-                        items(ungroupedBooks, key = { it.id }) { book ->
-                            val selected = book.id in selectedBookIds
-                            BookGridCard(
-                                book = book,
-                                multiSelectMode = multiSelectMode,
-                                selected = selected,
-                                onClick = {
-                                    if (multiSelectMode) {
-                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
-                                    } else {
-                                        onOpenBook(book)
-                                    }
-                                },
-                                onLongClick = {
-                                    multiSelectMode = true
-                                    selectedBookIds = selectedBookIds + book.id
+                    items(visibleSubfolders, key = { "folder_${it.first.id}" }) { (group, subBooks) ->
+                        FolderGridCard(
+                            group = group,
+                            books = subBooks,
+                            subfolderCount = subtreeSubfolderCountCache[group.id] ?: 0,
+                            onClick = { selectedGroupId = group.id },
+                            onLongClick = { manageGroupTarget = group }
+                        )
+                    }
+                    items(visibleBooks, key = { it.id }) { book ->
+                        val selected = book.id in selectedBookIds
+                        BookGridCard(
+                            book = book,
+                            multiSelectMode = multiSelectMode,
+                            selected = selected,
+                            onClick = {
+                                if (multiSelectMode) {
+                                    selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
+                                } else {
+                                    onOpenBook(book)
                                 }
-                            )
-                        }
-                    } else {
-                        items(filteredBooks, key = { it.id }) { book ->
-                            val selected = book.id in selectedBookIds
-                            BookGridCard(
-                                book = book,
-                                multiSelectMode = multiSelectMode,
-                                selected = selected,
-                                onClick = {
-                                    if (multiSelectMode) {
-                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
-                                    } else {
-                                        onOpenBook(book)
-                                    }
-                                },
-                                onLongClick = {
-                                    multiSelectMode = true
-                                    selectedBookIds = selectedBookIds + book.id
-                                }
-                            )
-                        }
+                            },
+                            onLongClick = {
+                                multiSelectMode = true
+                                selectedBookIds = selectedBookIds + book.id
+                            }
+                        )
+                    }
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "__FOOTER__") {
+                        Text(
+                            text = "— 本级共 ${visibleSubfolders.size} 个文件夹 · ${visibleBooks.size} 本直属书籍 —",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp)
+                        )
                     }
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    if (showFolderDeck) {
-                        items(folderEntries, key = { "folder_list_${it.first.id}" }) { (group, memberBooks) ->
-                            FolderListCard(
-                                group = group,
-                                books = memberBooks,
-                                onClick = { selectedGroupId = group.id },
-                                onLongClick = { renameGroupTarget = group }
-                            )
-                        }
-                        items(ungroupedBooks, key = { it.id }) { book ->
-                            val selected = book.id in selectedBookIds
-                            BookListCard(
-                                book = book,
-                                multiSelectMode = multiSelectMode,
-                                selected = selected,
-                                onClick = {
-                                    if (multiSelectMode) {
-                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
-                                    } else {
-                                        onOpenBook(book)
-                                    }
-                                },
-                                onLongClick = {
-                                    multiSelectMode = true
-                                    selectedBookIds = selectedBookIds + book.id
+                    items(visibleSubfolders, key = { "folder_list_${it.first.id}" }) { (group, subBooks) ->
+                        FolderListCard(
+                            group = group,
+                            books = subBooks,
+                            subfolderCount = subtreeSubfolderCountCache[group.id] ?: 0,
+                            onClick = { selectedGroupId = group.id },
+                            onLongClick = { manageGroupTarget = group }
+                        )
+                    }
+                    items(visibleBooks, key = { it.id }) { book ->
+                        val selected = book.id in selectedBookIds
+                        BookListCard(
+                            book = book,
+                            multiSelectMode = multiSelectMode,
+                            selected = selected,
+                            onClick = {
+                                if (multiSelectMode) {
+                                    selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
+                                } else {
+                                    onOpenBook(book)
                                 }
-                            )
-                        }
-                    } else {
-                        items(filteredBooks, key = { it.id }) { book ->
-                            val selected = book.id in selectedBookIds
-                            BookListCard(
-                                book = book,
-                                multiSelectMode = multiSelectMode,
-                                selected = selected,
-                                onClick = {
-                                    if (multiSelectMode) {
-                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
-                                    } else {
-                                        onOpenBook(book)
-                                    }
-                                },
-                                onLongClick = {
-                                    multiSelectMode = true
-                                    selectedBookIds = selectedBookIds + book.id
-                                }
-                            )
-                        }
+                            },
+                            onLongClick = {
+                                multiSelectMode = true
+                                selectedBookIds = selectedBookIds + book.id
+                            }
+                        )
+                    }
+                    item(key = "__FOOTER__") {
+                        Text(
+                            text = "— 本级共 ${visibleSubfolders.size} 个文件夹 · ${visibleBooks.size} 本直属书籍 —",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp)
+                        )
                     }
                 }
             }
         }
     }
 
-    if (showCreateGroupDialog) {
+    createGroupParentId?.let { parentId ->
+        val parentName = groupMap[parentId]?.name
         AlertDialog(
-            onDismissRequest = { showCreateGroupDialog = false },
-            title = { Text("新建书架分组") },
+            onDismissRequest = { createGroupParentId = null },
+            title = {
+                Text(if (parentName != null) "在「$parentName」下新建子文件夹" else "新建书架文件夹")
+            },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = newGroupName,
-                        onValueChange = { newGroupName = it },
-                        label = { Text("分组名称") },
-                        singleLine = true
-                    )
-                    if (groups.isNotEmpty()) {
-                        Text("已有分组（点击可删除）：", style = MaterialTheme.typography.labelMedium)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            groups.forEach { g ->
-                                OutlinedButton(
-                                    onClick = {
-                                        onDeleteGroup(g.id)
-                                        if (selectedGroupId == g.id) selectedGroupId = "__ALL__"
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                ) {
-                                    Text("${g.name} ×", fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-                }
+                OutlinedTextField(
+                    value = newGroupName,
+                    onValueChange = { newGroupName = it },
+                    label = { Text("文件夹名称") },
+                    singleLine = true
+                )
             },
             confirmButton = {
                 TextButton(
                     enabled = newGroupName.isNotBlank(),
                     onClick = {
-                        onCreateGroup(newGroupName.trim())
+                        onCreateGroup(newGroupName.trim(), parentId)
                         newGroupName = ""
-                        showCreateGroupDialog = false
+                        createGroupParentId = null
                     }
                 ) { Text("创建") }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateGroupDialog = false }) { Text("取消") }
+                TextButton(onClick = { createGroupParentId = null }) { Text("取消") }
             }
         )
     }
@@ -611,21 +766,28 @@ fun BookshelfScreen(
     if (showMoveGroupDialog) {
         AlertDialog(
             onDismissRequest = { showMoveGroupDialog = false },
-            title = { Text("移动到分组") },
+            title = { Text("移动 ${selectedBookIds.size} 本书到文件夹") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(
-                        onClick = {
-                            onMoveBooksToGroup(selectedBookIds.toList(), "")
-                            showMoveGroupDialog = false
-                            multiSelectMode = false
-                            selectedBookIds = emptySet()
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("未分组", modifier = Modifier.fillMaxWidth())
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                ) {
+                    item(key = "__ROOT__") {
+                        TextButton(
+                            onClick = {
+                                onMoveBooksToGroup(selectedBookIds.toList(), "")
+                                showMoveGroupDialog = false
+                                multiSelectMode = false
+                                selectedBookIds = emptySet()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("未分组（书架顶层）", modifier = Modifier.fillMaxWidth())
+                        }
+                        HorizontalDivider(thickness = 0.5.dp)
                     }
-                    groups.forEach { g ->
+                    items(indentedFolderPaths, key = { it.first.id }) { (g, pathLabel) ->
                         TextButton(
                             onClick = {
                                 onMoveBooksToGroup(selectedBookIds.toList(), g.id)
@@ -635,14 +797,19 @@ fun BookshelfScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(g.name, modifier = Modifier.fillMaxWidth())
+                            Text(
+                                pathLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { showMoveGroupDialog = false }) { Text("关闭") }
+                TextButton(onClick = { showMoveGroupDialog = false }) { Text("取消") }
             }
         )
     }
@@ -689,16 +856,17 @@ fun BookshelfScreen(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("移除书籍") },
+            title = { Text("批量移除书籍") },
             text = { Text("确定从书架移除选中的 ${selectedBookIds.size} 本书籍吗？（不会删除你手机原目录中的源文件）") },
             confirmButton = {
                 TextButton(onClick = {
-                    onDeleteBooks(selectedBookIds.toList())
+                    val toDelete = selectedBookIds.toList()
                     showDeleteConfirm = false
                     multiSelectMode = false
                     selectedBookIds = emptySet()
+                    onDeleteBooks(toDelete)
                 }) {
-                    Text("移除", color = MaterialTheme.colorScheme.error)
+                    Text("确认移除 (${selectedBookIds.size})", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
@@ -707,39 +875,78 @@ fun BookshelfScreen(
         )
     }
 
-    renameGroupTarget?.let { targetGroup ->
+    manageGroupTarget?.let { targetGroup ->
         var groupNameInput by remember(targetGroup.id) { mutableStateOf(targetGroup.name) }
+        var confirmDeleteTree by remember(targetGroup.id) { mutableStateOf(false) }
+        val totalInSubtree = subtreeBooksCache[targetGroup.id]?.size ?: 0
+        val subFolderCnt = subtreeSubfolderCountCache[targetGroup.id] ?: 0
+
         AlertDialog(
-            onDismissRequest = { renameGroupTarget = null },
-            title = { Text("管理书架文件夹") },
+            onDismissRequest = { manageGroupTarget = null },
+            title = { Text("管理文件夹「${targetGroup.name}」") },
             text = {
-                OutlinedTextField(
-                    value = groupNameInput,
-                    onValueChange = { groupNameInput = it },
-                    label = { Text("文件夹名称") },
-                    singleLine = true
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = groupNameInput,
+                        onValueChange = { groupNameInput = it },
+                        label = { Text("文件夹名称") },
+                        singleLine = true
+                    )
+                    Text(
+                        "内含 $subFolderCnt 个子文件夹，共 $totalInSubtree 本书。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onDeleteGroupKeepBooks(targetGroup.id)
+                            if (selectedGroupId == targetGroup.id) {
+                                selectedGroupId = targetGroup.parentId.ifBlank { "__ALL__" }
+                            }
+                            manageGroupTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("仅解散此夹（书籍与子夹上移至上级）", fontSize = 12.sp)
+                    }
+                    if (!confirmDeleteTree) {
+                        OutlinedButton(
+                            onClick = { confirmDeleteTree = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "连同内部所有子夹与 $totalInSubtree 本书一并移出书架",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 12.sp
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                onDeleteGroupWithBooks(targetGroup.id)
+                                if (selectedGroupId == targetGroup.id) {
+                                    selectedGroupId = targetGroup.parentId.ifBlank { "__ALL__" }
+                                }
+                                manageGroupTarget = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("再次点击确认移出全部 $totalInSubtree 本书")
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     enabled = groupNameInput.isNotBlank(),
                     onClick = {
                         onRenameGroup(targetGroup.id, groupNameInput.trim())
-                        renameGroupTarget = null
+                        manageGroupTarget = null
                     }
-                ) { Text("保存名称") }
+                ) { Text("保存新名称") }
             },
             dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        onDeleteGroup(targetGroup.id)
-                        if (selectedGroupId == targetGroup.id) selectedGroupId = "__ALL__"
-                        renameGroupTarget = null
-                    }) {
-                        Text("解散分类", color = MaterialTheme.colorScheme.error)
-                    }
-                    TextButton(onClick = { renameGroupTarget = null }) { Text("取消") }
-                }
+                TextButton(onClick = { manageGroupTarget = null }) { Text("关闭") }
             }
         )
     }
@@ -750,6 +957,7 @@ fun BookshelfScreen(
 private fun FolderGridCard(
     group: BookGroupEntity,
     books: List<BookEntity>,
+    subfolderCount: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -844,10 +1052,11 @@ private fun FolderGridCard(
         }
         Spacer(Modifier.height(2.dp))
         Text(
-            text = "文件夹 · 共 ${books.size} 部",
+            text = if (subfolderCount > 0) "含 $subfolderCount 个子夹 · ${books.size} 本" else "文件夹 · 共 ${books.size} 本",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -857,6 +1066,7 @@ private fun FolderGridCard(
 private fun FolderListCard(
     group: BookGroupEntity,
     books: List<BookEntity>,
+    subfolderCount: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -895,9 +1105,10 @@ private fun FolderListCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(4.dp))
+                val prefix = if (subfolderCount > 0) "$subfolderCount 个子夹 · " else ""
                 val sampleNames = books.take(3).joinToString("、") { it.title }
                 Text(
-                    text = "共 ${books.size} 本 · $sampleNames",
+                    text = "${prefix}共 ${books.size} 本" + if (sampleNames.isNotEmpty()) " · $sampleNames" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -936,7 +1147,6 @@ private fun BookGridCard(
         ) {
             BookCoverArt(book = book, modifier = Modifier.fillMaxSize())
 
-            // 格式角标
             Surface(
                 color = Color.Black.copy(alpha = 0.58f),
                 shape = RoundedCornerShape(4.dp),
@@ -1089,9 +1299,7 @@ private fun BookListCard(
 @Composable
 fun BookCoverArt(book: BookEntity, modifier: Modifier = Modifier) {
     val coverBitmap = remember(book.coverPath) {
-        if (book.coverPath.isNotBlank() && File(book.coverPath).exists()) {
-            runCatching { BitmapFactory.decodeFile(book.coverPath) }.getOrNull()
-        } else null
+        CoverBitmapCache.getOrLoad(book.coverPath)
     }
 
     if (coverBitmap != null) {
@@ -1110,7 +1318,6 @@ fun BookCoverArt(book: BookEntity, modifier: Modifier = Modifier) {
                 )
             )
         ) {
-            // 左侧书脊压痕
             Box(
                 modifier = Modifier
                     .fillMaxHeight()

@@ -101,45 +101,40 @@ object ChapterSplitter {
             }
         }
 
-        // 智能自动识别：先评估每条启用规则的匹配质量，再决定单规则或联合规则，或长文本兜底分段
+        // 单遍 64KB 缓冲扫描：同时评估所有启用规则，避免多次全盘读取与长行 String 分配
+        val compiledRules = activeRules.mapNotNull { rule ->
+            runCatching { rule to Regex(rule.regexPattern) }.getOrNull()
+        }
+        val (hitsByRuleIdx, measuredTotalChars) = scanAllRulesSinglePass(utf8File, compiledRules.map { it.second })
+
         data class Candidate(
+            val idx: Int,
             val rule: ChapterRuleEntity,
-            val hits: List<Hit>,
-            val totalChars: Long,
+            val filteredHits: List<Hit>,
             val score: Double
         )
 
-        var measuredTotalChars = 0L
         val candidates = mutableListOf<Candidate>()
-        for (rule in activeRules) {
-            val regex = runCatching { Regex(rule.regexPattern) }.getOrNull() ?: continue
-            val (rawHits, totalChars) = scanMatches(utf8File, listOf(regex))
-            measuredTotalChars = totalChars
-            val filtered = filterFakeTocHits(rawHits)
+        compiledRules.forEachIndexed { idx, (rule, _) ->
+            val filtered = filterFakeTocHits(hitsByRuleIdx[idx])
             if (filtered.isNotEmpty()) {
-                val score = evaluateCandidateScore(filtered, totalChars)
-                candidates.add(Candidate(rule, filtered, totalChars, score))
+                val score = evaluateCandidateScore(filtered, measuredTotalChars)
+                candidates.add(Candidate(idx, rule, filtered, score))
             }
         }
 
-        if (measuredTotalChars == 0L) {
-            measuredTotalChars = countChars(utf8File)
-        }
-
-        // 优先尝试最合适主规则 + 特殊头尾章规则（如序章/番外）合并
+        // 优先尝试最合适主规则 + 特殊头尾章规则（如序章/番外）直接内存合并
         val best = candidates.maxByOrNull { it.score }
-        if (best != null && best.hits.size >= 2) {
-            // 如果最佳规则不是“序章/楔子”规则，尝试叠加特殊头尾章（仅允许匹配前序/尾声等）
-            val specialRule = activeRules.firstOrNull { it.id == "rule_cn_brackets_special" }
-            val mergedHits = if (specialRule != null && best.rule.id != specialRule.id) {
-                val bestRegex = Regex(best.rule.regexPattern)
-                val spRegex = Regex(specialRule.regexPattern)
-                val (combinedRaw, tc) = scanMatches(utf8File, listOf(bestRegex, spRegex))
-                measuredTotalChars = tc
-                val combinedFiltered = filterFakeTocHits(combinedRaw)
-                if (combinedFiltered.size >= best.hits.size) combinedFiltered else best.hits
+        if (best != null && best.filteredHits.size >= 2) {
+            val specialCandidate = candidates.firstOrNull { it.rule.id == "rule_cn_brackets_special" }
+            val mergedHits = if (specialCandidate != null && best.rule.id != specialCandidate.rule.id) {
+                val combined = (hitsByRuleIdx[best.idx] + hitsByRuleIdx[specialCandidate.idx])
+                    .distinctBy { it.byteOffset }
+                    .sortedBy { it.byteOffset }
+                val combinedFiltered = filterFakeTocHits(combined)
+                if (combinedFiltered.size >= best.filteredHits.size) combinedFiltered else best.filteredHits
             } else {
-                best.hits
+                best.filteredHits
             }
             val chapters = buildChaptersFromHits(bookId, fileLen, measuredTotalChars, mergedHits, utf8File)
             return SplitResult(chapters, measuredTotalChars, best.rule.id, best.rule.name)
@@ -169,67 +164,81 @@ object ChapterSplitter {
         val title: String
     )
 
-    private fun scanMatches(utf8File: File, regexes: List<Regex>): Pair<List<Hit>, Long> {
-        val hits = mutableListOf<Hit>()
+    private fun scanAllRulesSinglePass(
+        utf8File: File,
+        regexes: List<Regex>
+    ): Pair<Array<MutableList<Hit>>, Long> {
+        val results = Array(regexes.size) { mutableListOf<Hit>() }
         var bytePos = 0L
         var charPos = 0L
-        val lineBuf = ByteArrayOutputStream(256)
+        var lineStartByte = 0L
+        var lineStartChar = 0L
+        var lineCharCount = 0L
+        val lineBytes = ByteArray(256)
+        var lineByteLen = 0
+        var lineOverflow = false
 
-        BufferedInputStream(utf8File.inputStream(), 64 * 1024).use { input ->
-            var lineStartByte = 0L
-            var lineStartChar = 0L
-            var lineCharCount = 0L
-            while (true) {
-                val b = input.read()
-                if (b == -1) {
-                    if (lineBuf.size() > 0) {
-                        val lineStr = lineBuf.toString(Charsets.UTF_8.name())
-                        checkLineMatch(lineStr, lineStartByte, lineStartChar, regexes, hits)
-                        charPos += lineCharCount
+        fun finishLine(hasNewline: Boolean) {
+            if (!lineOverflow && lineByteLen in 1..192 && regexes.isNotEmpty()) {
+                val lineStr = String(lineBytes, 0, lineByteLen, Charsets.UTF_8)
+                val trimmed = lineStr.trim()
+                if (trimmed.isNotEmpty() && trimmed.length <= MAX_TITLE_LENGTH) {
+                    val isLongSentence = trimmed.length > 32 &&
+                        (trimmed.endsWith("。") || trimmed.endsWith("”") || trimmed.endsWith("！"))
+                    if (!isLongSentence) {
+                        val safeChar = lineStartChar.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        for (i in regexes.indices) {
+                            if (regexes[i].matches(trimmed)) {
+                                results[i].add(Hit(lineStartByte, safeChar, trimmed))
+                            }
+                        }
                     }
-                    break
                 }
-                bytePos++
-                if (b == '\n'.code) {
-                    val lineStr = lineBuf.toString(Charsets.UTF_8.name())
-                    checkLineMatch(lineStr, lineStartByte, lineStartChar, regexes, hits)
-                    charPos += lineCharCount + 1
-                    lineBuf.reset()
-                    lineCharCount = 0L
-                    lineStartByte = bytePos
-                    lineStartChar = charPos
-                } else {
-                    if ((b and 0xC0) != 0x80) {
-                        lineCharCount++
-                    }
-                    if (lineBuf.size() < 512) {
-                        lineBuf.write(b)
+            }
+            charPos += lineCharCount + (if (hasNewline) 1L else 0L)
+            lineByteLen = 0
+            lineOverflow = false
+            lineCharCount = 0L
+            lineStartByte = bytePos
+            lineStartChar = charPos
+        }
+
+        val ioBuf = ByteArray(64 * 1024)
+        utf8File.inputStream().use { input ->
+            while (true) {
+                val n = input.read(ioBuf)
+                if (n <= 0) break
+                for (i in 0 until n) {
+                    val rawB = ioBuf[i].toInt() and 0xFF
+                    bytePos++
+                    if (rawB == '\n'.code) {
+                        finishLine(hasNewline = true)
+                    } else {
+                        if ((rawB and 0xC0) != 0x80) {
+                            lineCharCount++
+                        }
+                        if (!lineOverflow) {
+                            if (lineByteLen < 192) {
+                                lineBytes[lineByteLen++] = rawB.toByte()
+                            } else {
+                                lineOverflow = true
+                            }
+                        }
                     }
                 }
             }
         }
-        return hits to charPos
+        if (lineByteLen > 0 || lineOverflow) {
+            finishLine(hasNewline = false)
+        }
+        return results to charPos
     }
 
-    private fun checkLineMatch(
-        line: String,
-        byteOffset: Long,
-        charOffset: Long,
-        regexes: List<Regex>,
-        out: MutableList<Hit>
-    ) {
-        val trimmed = line.trim()
-        if (trimmed.isEmpty() || trimmed.length > MAX_TITLE_LENGTH) return
-        // 排除末尾是句子标点符号且过长的正文句
-        if (trimmed.length > 32 && (trimmed.endsWith("。") || trimmed.endsWith("”") || trimmed.endsWith("！"))) {
-            return
-        }
-        for (regex in regexes) {
-            if (regex.matches(trimmed)) {
-                out.add(Hit(byteOffset, charOffset.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), trimmed))
-                break
-            }
-        }
+    private fun scanMatches(utf8File: File, regexes: List<Regex>): Pair<List<Hit>, Long> {
+        val (arr, totalChars) = scanAllRulesSinglePass(utf8File, regexes)
+        if (arr.isEmpty()) return emptyList<Hit>() to totalChars
+        val merged = arr.flatMap { it }.distinctBy { it.byteOffset }.sortedBy { it.byteOffset }
+        return merged to totalChars
     }
 
     /**

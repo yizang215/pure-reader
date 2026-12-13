@@ -11,8 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.DocumentScanner
-import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,11 +44,11 @@ import com.purereader.app.ui.mine.MineScreen
 import com.purereader.app.ui.reader.PdfReaderScreen
 import com.purereader.app.ui.reader.ReaderScreen
 import com.purereader.app.ui.theme.PureReaderTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -73,6 +74,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             PureReaderTheme {
                 PureReaderRoot(
+                    appScope = lifecycleScope,
                     db = db,
                     prefs = prefs,
                     importer = importer,
@@ -140,6 +142,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun PureReaderRoot(
+    appScope: CoroutineScope,
     db: ReaderDatabase,
     prefs: ReaderPreferences,
     importer: BookImporter,
@@ -151,18 +154,26 @@ private fun PureReaderRoot(
     onRequestReload: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var currentTab by remember { mutableIntStateOf(0) } // 0=书架, 1=导入, 2=我的
+    var currentTab by remember { mutableIntStateOf(0) } // 0=书架, 1=导入, 2=设置
 
     var books by remember { mutableStateOf<List<BookEntity>>(emptyList()) }
     var groups by remember { mutableStateOf<List<BookGroupEntity>>(emptyList()) }
     var existingHashes by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    var isImporting by remember { mutableStateOf(false) }
+    var importProgressRatio by remember { mutableFloatStateOf(0f) }
+    var importProgressText by remember { mutableStateOf("") }
+    var importStatusBanner by remember { mutableStateOf<String?>(null) }
+
+    var isShelfBusy by remember { mutableStateOf(false) }
+    var shelfBusyMessage by remember { mutableStateOf("") }
 
     val isGrid by prefs.isGridBookshelf.collectAsState()
     val folderViewMode by prefs.folderViewMode.collectAsState()
     val sortMode by prefs.sortMode.collectAsState()
 
     fun refreshShelf() {
-        scope.launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
             val b = db.getAllBooks()
             val g = db.getGroups()
             val h = db.getAllBookHashes()
@@ -211,7 +222,7 @@ private fun PureReaderRoot(
                 NavigationBarItem(
                     selected = currentTab == 0,
                     onClick = { currentTab = 0 },
-                    icon = { Icon(Icons.Outlined.MenuBook, contentDescription = "书架") },
+                    icon = { Icon(Icons.AutoMirrored.Outlined.MenuBook, contentDescription = "书架") },
                     label = { Text("书架") }
                 )
                 NavigationBarItem(
@@ -223,7 +234,7 @@ private fun PureReaderRoot(
                 NavigationBarItem(
                     selected = currentTab == 2,
                     onClick = { currentTab = 2 },
-                    icon = { Icon(Icons.Outlined.Tune, contentDescription = "我的") },
+                    icon = { Icon(Icons.Outlined.Tune, contentDescription = "设置") },
                     label = { Text("设置") }
                 )
             }
@@ -241,60 +252,99 @@ private fun PureReaderRoot(
                     isGrid = isGrid,
                     folderViewMode = folderViewMode,
                     sortMode = sortMode,
+                    isBusyOperating = isShelfBusy || isImporting,
+                    busyMessage = if (isShelfBusy) shelfBusyMessage else importProgressText,
                     onToggleGrid = { prefs.setGridBookshelf(!isGrid) },
                     onToggleFolderView = { prefs.setFolderViewMode(!folderViewMode) },
                     onChangeSortMode = { prefs.setSortMode(it) },
                     onOpenBook = { b -> onSetActiveBook(b) },
                     onGoImport = { currentTab = 1 },
-                    onCreateGroup = { name ->
-                        scope.launch(Dispatchers.IO) {
-                            db.upsertGroup(BookGroupEntity(name = name, sortOrder = groups.size))
+                    onCreateGroup = { name, parentId ->
+                        appScope.launch(Dispatchers.IO) {
+                            db.getOrCreateGroupByName(name, parentId)
                             refreshShelf()
                         }
                     },
                     onRenameGroup = { gid, newName ->
-                        scope.launch(Dispatchers.IO) {
+                        appScope.launch(Dispatchers.IO) {
                             db.renameGroup(gid, newName)
                             refreshShelf()
                         }
                     },
-                    onDeleteGroup = { gid ->
-                        scope.launch(Dispatchers.IO) {
+                    onDeleteGroupKeepBooks = { gid ->
+                        appScope.launch(Dispatchers.IO) {
                             db.deleteGroup(gid)
                             refreshShelf()
                         }
                     },
+                    onDeleteGroupWithBooks = { gid ->
+                        appScope.launch(Dispatchers.IO) {
+                            withContext(Dispatchers.Main) {
+                                isShelfBusy = true
+                                shelfBusyMessage = "正在批量移出文件夹及书籍…"
+                            }
+                            val deleted = db.deleteGroupAndSubtreeBooks(gid)
+                            deleted.forEach { repo.deleteBookFiles(it) }
+                            refreshShelf()
+                            withContext(Dispatchers.Main) {
+                                isShelfBusy = false
+                                shelfBusyMessage = ""
+                            }
+                        }
+                    },
                     onMoveBooksToGroup = { ids, gid ->
-                        scope.launch(Dispatchers.IO) {
+                        appScope.launch(Dispatchers.IO) {
                             db.updateBooksGroup(ids, gid)
                             refreshShelf()
                         }
                     },
                     onRenameBook = { book, newTitle, newAuthor ->
-                        scope.launch(Dispatchers.IO) {
+                        appScope.launch(Dispatchers.IO) {
                             db.updateBookMetadata(book.id, newTitle, newAuthor, book.groupId)
                             refreshShelf()
                         }
                     },
                     onDeleteBooks = { ids ->
-                        scope.launch(Dispatchers.IO) {
-                            for (id in ids) {
-                                db.getBookById(id)?.let { repo.deleteBookFiles(it) }
-                                db.deleteBook(id)
+                        appScope.launch(Dispatchers.IO) {
+                            withContext(Dispatchers.Main) {
+                                isShelfBusy = true
+                                shelfBusyMessage = "正在移除 ${ids.size} 本书籍…"
                             }
+                            val deleted = db.deleteBooksBatch(ids)
+                            deleted.forEach { repo.deleteBookFiles(it) }
                             refreshShelf()
+                            withContext(Dispatchers.Main) {
+                                isShelfBusy = false
+                                shelfBusyMessage = ""
+                            }
                         }
                     }
                 )
                 1 -> ImportScreen(
                     existingHashes = existingHashes,
+                    isImporting = isImporting,
+                    importProgressRatio = importProgressRatio,
+                    importProgressText = importProgressText,
+                    statusBanner = importStatusBanner,
+                    onClearStatusBanner = { importStatusBanner = null },
                     onImportUris = { uris ->
-                        withContext(Dispatchers.IO) {
+                        if (isImporting) return@ImportScreen
+                        appScope.launch(Dispatchers.IO) {
+                            withContext(Dispatchers.Main) {
+                                isImporting = true
+                                importProgressRatio = 0f
+                                importProgressText = "正在导入 ${uris.size} 个文件…"
+                                importStatusBanner = null
+                            }
                             var okCount = 0
                             var dupCount = 0
                             var failCount = 0
                             var firstErr: String? = null
-                            for (u in uris) {
+                            uris.forEachIndexed { idx, u ->
+                                withContext(Dispatchers.Main) {
+                                    importProgressRatio = (idx + 1).toFloat() / uris.size.coerceAtLeast(1)
+                                    importProgressText = "正在导入 (${idx + 1}/${uris.size})…"
+                                }
                                 when (val out = importer.importFromUri(u)) {
                                     is BookImporter.ImportOutcome.Imported -> okCount++
                                     is BookImporter.ImportOutcome.Duplicate -> dupCount++
@@ -305,40 +355,68 @@ private fun PureReaderRoot(
                                 }
                             }
                             refreshShelf()
-                            "导入完成：新增 $okCount 本，已存在跳过 $dupCount 本" +
-                                (if (failCount > 0) "，失败 $failCount 个（${firstErr ?: "未知错误"}）" else "")
+                            withContext(Dispatchers.Main) {
+                                isImporting = false
+                                importProgressText = ""
+                                importStatusBanner = "导入完成：新增 $okCount 本，已存在跳过 $dupCount 本" +
+                                    (if (failCount > 0) "，失败 $failCount 个（${firstErr ?: "未知错误"}）" else "")
+                            }
                         }
                     },
-                    onImportFolderTree = { treeUri, splitSubfolders, onProgress ->
-                        withContext(Dispatchers.IO) {
-                            val res = importer.importFolderTree(treeUri, splitSubfolders) { done, total, name ->
+                    onImportFolderTree = { treeUri, preserveHierarchy ->
+                        if (isImporting) return@ImportScreen
+                        appScope.launch(Dispatchers.IO) {
+                            withContext(Dispatchers.Main) {
+                                isImporting = true
+                                importProgressRatio = 0f
+                                importProgressText = "正在扫描文件夹目录树…"
+                                importStatusBanner = null
+                            }
+                            val res = importer.importFolderTree(treeUri, preserveHierarchy) { done, total, name ->
+                                if (done % 10 == 0) refreshShelf()
                                 launch(Dispatchers.Main) {
-                                    onProgress(done, total, name)
+                                    importProgressRatio = if (total > 0) done.toFloat() / total else 0f
+                                    importProgressText = "正在导入 ($done/$total)：$name"
                                 }
                             }
                             refreshShelf()
-                            if (res.importedCount == 0 && res.duplicateCount == 0 && res.failedCount == 0) {
-                                "所选文件夹中未找到支持的电子书文件"
-                            } else {
-                                val folderDesc = if (res.groupNames.isNotEmpty()) {
-                                    " · 归入分类：${res.groupNames.joinToString("、")}"
-                                } else ""
-                                "整夹导入完成：新增 ${res.importedCount} 本，跳过 ${res.duplicateCount} 本" +
-                                    (if (res.failedCount > 0) "，失败 ${res.failedCount} 个（${res.firstError ?: "未知错误"}）" else "") +
-                                    folderDesc
+                            withContext(Dispatchers.Main) {
+                                isImporting = false
+                                importProgressText = ""
+                                importStatusBanner = if (res.importedCount == 0 && res.duplicateCount == 0 && res.failedCount == 0) {
+                                    "所选文件夹中未找到支持的电子书文件"
+                                } else {
+                                    val folderDesc = if (res.groupNames.isNotEmpty()) {
+                                        " · 目录：${res.groupNames.joinToString("、")}"
+                                    } else ""
+                                    "整夹导入完成：新增 ${res.importedCount} 本，重复归类 ${res.duplicateCount} 本" +
+                                        (if (res.failedCount > 0) "，失败 ${res.failedCount} 个（${res.firstError ?: "未知错误"}）" else "") +
+                                        folderDesc
+                                }
                             }
                         }
                     },
                     onImportLocalFiles = { files, autoGroupByFolder ->
-                        withContext(Dispatchers.IO) {
+                        if (isImporting) return@ImportScreen
+                        appScope.launch(Dispatchers.IO) {
+                            withContext(Dispatchers.Main) {
+                                isImporting = true
+                                importProgressRatio = 0f
+                                importProgressText = "正在批量导入 ${files.size} 本扫描书籍…"
+                                importStatusBanner = null
+                            }
                             val res = importer.importLocalFilesWithFolderGroups(files, autoGroupByFolder)
                             refreshShelf()
-                            val folderDesc = if (autoGroupByFolder && res.groupNames.isNotEmpty()) {
-                                " · 已建分类：${res.groupNames.joinToString("、")}"
-                            } else ""
-                            "批量导入完成：新增 ${res.importedCount} 本，重复跳过 ${res.duplicateCount} 本" +
-                                (if (res.failedCount > 0) "，失败 ${res.failedCount} 个（${res.firstError ?: "未知错误"}）" else "") +
-                                folderDesc
+                            withContext(Dispatchers.Main) {
+                                isImporting = false
+                                importProgressText = ""
+                                val folderDesc = if (autoGroupByFolder && res.groupNames.isNotEmpty()) {
+                                    " · 目录：${res.groupNames.joinToString("、")}"
+                                } else ""
+                                importStatusBanner = "批量导入完成：新增 ${res.importedCount} 本，重复归类 ${res.duplicateCount} 本" +
+                                    (if (res.failedCount > 0) "，失败 ${res.failedCount} 个（${res.firstError ?: "未知错误"}）" else "") +
+                                    folderDesc
+                            }
                         }
                     },
                     onDoneNavigateBookshelf = { currentTab = 0 }

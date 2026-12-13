@@ -23,7 +23,7 @@ class ReaderDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "purereader.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         @Volatile
         private var instance: ReaderDatabase? = null
@@ -90,10 +90,12 @@ class ReaderDatabase(context: Context) :
             CREATE TABLE book_groups (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                sort_order INTEGER NOT NULL DEFAULT 0
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                parent_id TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX idx_groups_parent ON book_groups(parent_id)")
         db.execSQL(
             """
             CREATE TABLE books (
@@ -195,7 +197,24 @@ class ReaderDatabase(context: Context) :
         insertDefaultRules(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            var hasParentCol = false
+            db.rawQuery("PRAGMA table_info(book_groups)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0 && c.getString(nameIdx) == "parent_id") {
+                        hasParentCol = true
+                        break
+                    }
+                }
+            }
+            if (!hasParentCol) {
+                db.execSQL("ALTER TABLE book_groups ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''")
+            }
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_groups_parent ON book_groups(parent_id)")
+        }
+    }
 
     private fun insertDefaultRules(db: SQLiteDatabase) {
         for (rule in BUILTIN_CHAPTER_RULES) {
@@ -339,6 +358,30 @@ class ReaderDatabase(context: Context) :
         writableDatabase.delete("books", "id = ?", arrayOf(bookId))
     }
 
+    fun deleteBooksBatch(bookIds: List<String>): List<BookEntity> {
+        if (bookIds.isEmpty()) return emptyList()
+        val uniqueIds = bookIds.distinct()
+        val deletedBooks = mutableListOf<BookEntity>()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (chunk in uniqueIds.chunked(400)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                val args = chunk.toTypedArray()
+                db.rawQuery("SELECT * FROM books WHERE id IN ($placeholders)", args).use { c ->
+                    while (c.moveToNext()) deletedBooks.add(c.toBookEntity())
+                }
+                db.execSQL("DELETE FROM bookmarks WHERE book_id IN ($placeholders)", args)
+                db.execSQL("DELETE FROM chapters WHERE book_id IN ($placeholders)", args)
+                db.execSQL("DELETE FROM books WHERE id IN ($placeholders)", args)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return deletedBooks
+    }
+
     fun addReadingSeconds(bookId: String, deltaSeconds: Long) {
         if (deltaSeconds <= 0) return
         val db = writableDatabase
@@ -470,12 +513,14 @@ class ReaderDatabase(context: Context) :
     fun getGroups(): List<BookGroupEntity> {
         val list = mutableListOf<BookGroupEntity>()
         readableDatabase.rawQuery("SELECT * FROM book_groups ORDER BY sort_order ASC, name ASC", null).use { c ->
+            val pIdx = c.getColumnIndex("parent_id")
             while (c.moveToNext()) {
                 list.add(
                     BookGroupEntity(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
                         name = c.getString(c.getColumnIndexOrThrow("name")),
-                        sortOrder = c.getInt(c.getColumnIndexOrThrow("sort_order"))
+                        sortOrder = c.getInt(c.getColumnIndexOrThrow("sort_order")),
+                        parentId = if (pIdx >= 0) (c.getString(pIdx) ?: "") else ""
                     )
                 )
             }
@@ -488,32 +533,49 @@ class ReaderDatabase(context: Context) :
             put("id", group.id)
             put("name", group.name)
             put("sort_order", group.sortOrder)
+            put("parent_id", group.parentId)
         }
         writableDatabase.insertWithOnConflict("book_groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     @Synchronized
-    fun getOrCreateGroupByName(name: String): BookGroupEntity {
+    fun getOrCreateGroupByName(name: String, parentId: String = ""): BookGroupEntity {
         val clean = name.trim().ifBlank { "未命名文件夹" }
         readableDatabase.rawQuery(
-            "SELECT * FROM book_groups WHERE name = ? LIMIT 1",
-            arrayOf(clean)
+            "SELECT * FROM book_groups WHERE name = ? AND parent_id = ? LIMIT 1",
+            arrayOf(clean, parentId)
         ).use { c ->
             if (c.moveToFirst()) {
+                val pIdx = c.getColumnIndex("parent_id")
                 return BookGroupEntity(
                     id = c.getString(c.getColumnIndexOrThrow("id")),
                     name = c.getString(c.getColumnIndexOrThrow("name")),
-                    sortOrder = c.getInt(c.getColumnIndexOrThrow("sort_order"))
+                    sortOrder = c.getInt(c.getColumnIndexOrThrow("sort_order")),
+                    parentId = if (pIdx >= 0) (c.getString(pIdx) ?: "") else ""
                 )
             }
         }
         var nextOrder = 0
-        readableDatabase.rawQuery("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM book_groups", null).use { c ->
+        readableDatabase.rawQuery(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM book_groups WHERE parent_id = ?",
+            arrayOf(parentId)
+        ).use { c ->
             if (c.moveToFirst()) nextOrder = c.getInt(0)
         }
-        val created = BookGroupEntity(name = clean, sortOrder = nextOrder)
+        val created = BookGroupEntity(name = clean, sortOrder = nextOrder, parentId = parentId)
         upsertGroup(created)
         return created
+    }
+
+    @Synchronized
+    fun getOrCreateFolderPath(pathSegments: List<String>): String {
+        var currentParentId = ""
+        for (seg in pathSegments) {
+            val clean = seg.trim()
+            if (clean.isEmpty()) continue
+            currentParentId = getOrCreateGroupByName(clean, currentParentId).id
+        }
+        return currentParentId
     }
 
     fun renameGroup(groupId: String, newName: String) {
@@ -527,13 +589,67 @@ class ReaderDatabase(context: Context) :
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val cv = ContentValues().apply { put("group_id", "") }
-            db.update("books", cv, "group_id = ?", arrayOf(groupId))
+            var parentId = ""
+            db.rawQuery("SELECT parent_id FROM book_groups WHERE id = ? LIMIT 1", arrayOf(groupId)).use { c ->
+                if (c.moveToFirst()) parentId = c.getString(0) ?: ""
+            }
+            val cvBook = ContentValues().apply { put("group_id", parentId) }
+            db.update("books", cvBook, "group_id = ?", arrayOf(groupId))
+            val cvSub = ContentValues().apply { put("parent_id", parentId) }
+            db.update("book_groups", cvSub, "parent_id = ?", arrayOf(groupId))
             db.delete("book_groups", "id = ?", arrayOf(groupId))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun deleteGroupAndSubtreeBooks(groupId: String): List<BookEntity> {
+        val allGroups = getGroups()
+        val childrenByParent = allGroups.groupBy { it.parentId }
+        val subtreeGroupIds = linkedSetOf<String>()
+        val queue = ArrayDeque<String>()
+        queue.addLast(groupId)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            if (subtreeGroupIds.add(cur)) {
+                childrenByParent[cur]?.forEach { child -> queue.addLast(child.id) }
+            }
+        }
+
+        val deletedBooks = mutableListOf<BookEntity>()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val groupList = subtreeGroupIds.toList()
+            val targetBookIds = mutableListOf<String>()
+            for (gChunk in groupList.chunked(400)) {
+                val ph = gChunk.joinToString(",") { "?" }
+                val args = gChunk.toTypedArray()
+                db.rawQuery("SELECT * FROM books WHERE group_id IN ($ph)", args).use { c ->
+                    while (c.moveToNext()) {
+                        val b = c.toBookEntity()
+                        deletedBooks.add(b)
+                        targetBookIds.add(b.id)
+                    }
+                }
+            }
+            for (bChunk in targetBookIds.chunked(400)) {
+                val ph = bChunk.joinToString(",") { "?" }
+                val args = bChunk.toTypedArray()
+                db.execSQL("DELETE FROM bookmarks WHERE book_id IN ($ph)", args)
+                db.execSQL("DELETE FROM chapters WHERE book_id IN ($ph)", args)
+                db.execSQL("DELETE FROM books WHERE id IN ($ph)", args)
+            }
+            for (gChunk in groupList.chunked(400)) {
+                val ph = gChunk.joinToString(",") { "?" }
+                db.execSQL("DELETE FROM book_groups WHERE id IN ($ph)", gChunk.toTypedArray())
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return deletedBooks
     }
 
     // ---------- Chapter Rules ----------

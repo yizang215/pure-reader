@@ -66,7 +66,8 @@ class BookImporter(
         uri: Uri,
         targetGroupId: String = "",
         displayNameOverride: String? = null,
-        addedAtOverride: Long? = null
+        addedAtOverride: Long? = null,
+        reassignGroupIfDuplicate: Boolean = false
     ): ImportOutcome {
         val rawDisplayName = (displayNameOverride?.takeIf { it.isNotBlank() }
             ?: queryDisplayName(uri)
@@ -92,7 +93,8 @@ class BookImporter(
                 sourceUri = uri.toString(),
                 deleteSourceAfter = true,
                 targetGroupId = targetGroupId,
-                addedAtOverride = addedAtOverride
+                addedAtOverride = addedAtOverride,
+                reassignGroupIfDuplicate = reassignGroupIfDuplicate
             )
         } catch (e: Exception) {
             Log.e("BookImporter", "Import failed for $displayName ($uri)", e)
@@ -117,7 +119,8 @@ class BookImporter(
     fun importFromLocalFile(
         file: File,
         targetGroupId: String = "",
-        addedAtOverride: Long? = null
+        addedAtOverride: Long? = null,
+        reassignGroupIfDuplicate: Boolean = false
     ): ImportOutcome {
         if (!file.exists() || !file.isFile) {
             return ImportOutcome.Failed("文件不存在：${file.absolutePath}")
@@ -134,7 +137,8 @@ class BookImporter(
                 sourceUri = file.absolutePath,
                 deleteSourceAfter = false,
                 targetGroupId = targetGroupId,
-                addedAtOverride = addedAtOverride
+                addedAtOverride = addedAtOverride,
+                reassignGroupIfDuplicate = reassignGroupIfDuplicate
             )
         } catch (e: Exception) {
             Log.e("BookImporter", "Import local failed: ${file.absolutePath}", e)
@@ -144,7 +148,7 @@ class BookImporter(
 
     fun importFolderTree(
         treeUri: Uri,
-        splitSubfoldersAsGroups: Boolean,
+        preserveHierarchy: Boolean = true,
         onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> }
     ): FolderImportResult {
         val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -156,7 +160,7 @@ class BookImporter(
         data class TreeCandidate(
             val docUri: Uri,
             val displayName: String,
-            val groupName: String
+            val pathSegments: List<String>
         )
 
         val candidates = mutableListOf<TreeCandidate>()
@@ -166,10 +170,10 @@ class BookImporter(
             DocumentsContract.Document.COLUMN_MIME_TYPE
         )
 
-        fun walkTree(parentDocId: String, currentFolderName: String, depth: Int) {
-            if (depth > 6) return
+        fun walkTree(parentDocId: String, pathSegments: List<String>, depth: Int) {
+            if (depth > 12) return
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-            runCatching {
+            try {
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
                     val idIdx = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameIdx = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -180,31 +184,39 @@ class BookImporter(
                         val mime = c.getString(mimeIdx) ?: ""
                         if (childName.startsWith(".")) continue
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            walkTree(childId, childName, depth + 1)
+                            walkTree(childId, pathSegments + childName, depth + 1)
                         } else {
                             val ext = childName.substringAfterLast('.', "").lowercase()
                             if (BookFormat.fromExtension(ext) != null) {
                                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                                val assignedGroup = if (splitSubfoldersAsGroups) currentFolderName else rootName
-                                candidates.add(TreeCandidate(docUri, childName, assignedGroup))
+                                val assignedPath = if (preserveHierarchy) pathSegments else listOf(rootName)
+                                candidates.add(TreeCandidate(docUri, childName, assignedPath))
                             }
                         }
                     }
                 }
+            } catch (e: Exception) {
+                Log.w("BookImporter", "walkTree error at $parentDocId ($pathSegments)", e)
             }
         }
 
-        walkTree(treeDocId, rootName, 0)
+        walkTree(treeDocId, listOf(rootName), 0)
         if (candidates.isEmpty()) {
             return FolderImportResult(0, 0, 0, emptyList())
         }
 
         val sorted = candidates.sortedWith { a, b ->
-            val gCmp = NaturalSortComparator.compare(a.groupName, b.groupName)
-            if (gCmp != 0) gCmp else NaturalSortComparator.compare(a.displayName, b.displayName)
+            val minSize = minOf(a.pathSegments.size, b.pathSegments.size)
+            for (i in 0 until minSize) {
+                val cmp = NaturalSortComparator.compare(a.pathSegments[i], b.pathSegments[i])
+                if (cmp != 0) return@sortedWith cmp
+            }
+            val sizeCmp = a.pathSegments.size.compareTo(b.pathSegments.size)
+            if (sizeCmp != 0) sizeCmp else NaturalSortComparator.compare(a.displayName, b.displayName)
         }
 
-        val groupCache = linkedMapOf<String, String>()
+        val pathCache = linkedMapOf<List<String>, String>()
+        val topAndLeafNames = linkedSetOf<String>()
         var ok = 0
         var dup = 0
         var fail = 0
@@ -213,10 +225,19 @@ class BookImporter(
 
         sorted.forEachIndexed { idx, item ->
             onProgress(idx + 1, sorted.size, item.displayName)
-            val groupId = groupCache.getOrPut(item.groupName) {
-                db.getOrCreateGroupByName(item.groupName).id
+            val groupId = pathCache.getOrPut(item.pathSegments) {
+                db.getOrCreateFolderPath(item.pathSegments)
             }
-            when (val out = importFromUri(item.docUri, targetGroupId = groupId, displayNameOverride = item.displayName, addedAtOverride = baseTime + idx)) {
+            topAndLeafNames.add(item.pathSegments.joinToString("/"))
+            when (
+                val out = importFromUri(
+                    uri = item.docUri,
+                    targetGroupId = groupId,
+                    displayNameOverride = item.displayName,
+                    addedAtOverride = baseTime + idx,
+                    reassignGroupIfDuplicate = true
+                )
+            ) {
                 is ImportOutcome.Imported -> ok++
                 is ImportOutcome.Duplicate -> dup++
                 is ImportOutcome.Failed -> {
@@ -225,7 +246,7 @@ class BookImporter(
                 }
             }
         }
-        return FolderImportResult(ok, dup, fail, groupCache.keys.toList(), firstErr)
+        return FolderImportResult(ok, dup, fail, topAndLeafNames.take(5), firstErr)
     }
 
     fun importLocalFilesWithFolderGroups(
@@ -233,29 +254,62 @@ class BookImporter(
         autoGroupByFolder: Boolean
     ): FolderImportResult {
         if (files.isEmpty()) return FolderImportResult(0, 0, 0, emptyList())
+        val storageRoot = runCatching {
+            android.os.Environment.getExternalStorageDirectory().canonicalPath
+        }.getOrDefault("")
         val ignoredFolderNames = setOf("", "0", "emulated", "sdcard", "storage")
-        val sorted = files.sortedWith { a, b ->
-            val pa = a.parentFile?.name.orEmpty()
-            val pb = b.parentFile?.name.orEmpty()
-            val pCmp = NaturalSortComparator.compare(pa, pb)
-            if (pCmp != 0) pCmp else NaturalSortComparator.compare(a.name, b.name)
+        val genericTopFolders = setOf("download", "downloads", "documents")
+
+        fun extractFolderSegments(file: File): List<String> {
+            val parent = file.parentFile ?: return emptyList()
+            val parentCanonical = runCatching { parent.canonicalPath }.getOrDefault(parent.absolutePath)
+            val rawSegs = if (storageRoot.isNotEmpty() && parentCanonical.startsWith(storageRoot)) {
+                parentCanonical.removePrefix(storageRoot).trim(File.separatorChar).split(File.separatorChar)
+            } else {
+                listOf(parent.name)
+            }.filter { it.isNotBlank() && it.lowercase() !in ignoredFolderNames }
+
+            return if (rawSegs.size >= 2 && rawSegs.first().lowercase() in genericTopFolders) {
+                rawSegs.drop(1)
+            } else {
+                rawSegs
+            }
         }
 
-        val groupCache = linkedMapOf<String, String>()
+        val items = files.map { f -> f to extractFolderSegments(f) }
+        val sorted = items.sortedWith { (fa, pa), (fb, pb) ->
+            val minSize = minOf(pa.size, pb.size)
+            for (i in 0 until minSize) {
+                val cmp = NaturalSortComparator.compare(pa[i], pb[i])
+                if (cmp != 0) return@sortedWith cmp
+            }
+            val sizeCmp = pa.size.compareTo(pb.size)
+            if (sizeCmp != 0) sizeCmp else NaturalSortComparator.compare(fa.name, fb.name)
+        }
+
+        val pathCache = linkedMapOf<List<String>, String>()
+        val folderSummary = linkedSetOf<String>()
         var ok = 0
         var dup = 0
         var fail = 0
         var firstErr: String? = null
         val baseTime = System.currentTimeMillis()
 
-        sorted.forEachIndexed { idx, file ->
-            val folderName = file.parentFile?.name?.trim().orEmpty()
-            val groupId = if (autoGroupByFolder && folderName.lowercase() !in ignoredFolderNames) {
-                groupCache.getOrPut(folderName) {
-                    db.getOrCreateGroupByName(folderName).id
+        sorted.forEachIndexed { idx, (file, segments) ->
+            val groupId = if (autoGroupByFolder && segments.isNotEmpty()) {
+                folderSummary.add(segments.joinToString("/"))
+                pathCache.getOrPut(segments) {
+                    db.getOrCreateFolderPath(segments)
                 }
             } else ""
-            when (val out = importFromLocalFile(file, targetGroupId = groupId, addedAtOverride = baseTime + idx)) {
+            when (
+                val out = importFromLocalFile(
+                    file = file,
+                    targetGroupId = groupId,
+                    addedAtOverride = baseTime + idx,
+                    reassignGroupIfDuplicate = autoGroupByFolder
+                )
+            ) {
                 is ImportOutcome.Imported -> ok++
                 is ImportOutcome.Duplicate -> dup++
                 is ImportOutcome.Failed -> {
@@ -264,7 +318,7 @@ class BookImporter(
                 }
             }
         }
-        return FolderImportResult(ok, dup, fail, groupCache.keys.toList(), firstErr)
+        return FolderImportResult(ok, dup, fail, folderSummary.take(5), firstErr)
     }
 
     private fun queryDocDisplayName(docUri: Uri): String? {
@@ -286,12 +340,13 @@ class BookImporter(
         sourceUri: String,
         deleteSourceAfter: Boolean,
         targetGroupId: String = "",
-        addedAtOverride: Long? = null
+        addedAtOverride: Long? = null,
+        reassignGroupIfDuplicate: Boolean = false
     ): ImportOutcome {
         val fileHash = sha256Of(sourceFile)
         val existing = db.getBookByHash(fileHash)
         if (existing != null) {
-            if (targetGroupId.isNotBlank() && existing.groupId.isBlank()) {
+            if (targetGroupId.isNotBlank() && (existing.groupId.isBlank() || (reassignGroupIfDuplicate && existing.groupId != targetGroupId))) {
                 db.updateBooksGroup(listOf(existing.id), targetGroupId)
             }
             if (deleteSourceAfter) sourceFile.delete()

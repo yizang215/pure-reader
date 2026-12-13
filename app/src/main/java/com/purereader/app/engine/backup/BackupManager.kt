@@ -68,6 +68,7 @@ object BackupManager {
                     put("id", g.id)
                     put("name", g.name)
                     put("sortOrder", g.sortOrder)
+                    put("parentId", g.parentId)
                 })
             }
             root.put("groups", groupsArr)
@@ -185,7 +186,8 @@ object BackupManager {
                         BookGroupEntity(
                             id = o.getString("id"),
                             name = o.getString("name"),
-                            sortOrder = o.optInt("sortOrder", i)
+                            sortOrder = o.optInt("sortOrder", i),
+                            parentId = o.optString("parentId", "")
                         )
                     )
                     groupsCount++

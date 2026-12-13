@@ -91,7 +91,6 @@ class BookImportInstrumentedTest {
             val res = importer.importLocalFilesWithFolderGroups(listOf(f2, f10, f1), autoGroupByFolder = true)
             assertEquals(3, res.importedCount)
             assertEquals(0, res.failedCount)
-            assertEquals(listOf(folder.name), res.groupNames)
 
             val group = db.getGroups().firstOrNull { it.name == folder.name }
             assertNotNull(group)
@@ -101,12 +100,47 @@ class BookImportInstrumentedTest {
             assertEquals(3, booksInGroup.size)
             importedIds.addAll(booksInGroup.map { it.id })
         } finally {
-            for (id in importedIds) {
-                db.getBookById(id)?.let { repo.deleteBookFiles(it) }
-                db.deleteBook(id)
-            }
+            val deleted = db.deleteBooksBatch(importedIds)
+            deleted.forEach { repo.deleteBookFiles(it) }
             createdGroupId?.let { db.deleteGroup(it) }
             folder.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildsNestedThreeLevelFoldersAndDeletesSubtreeCleanly() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = ReaderDatabase.getInstance(context)
+        val importer = BookImporter(context, db)
+        val repo = BookContentRepository(context, db)
+
+        val rootName = "大书库_${System.currentTimeMillis()}"
+        val leaf1Id = db.getOrCreateFolderPath(listOf(rootName, "玄幻", "凡人修仙传"))
+        val leaf2Id = db.getOrCreateFolderPath(listOf(rootName, "科幻", "三体"))
+        val allGroups = db.getGroups()
+        val rootGroup = allGroups.first { it.name == rootName && it.parentId == "" }
+        val xuanhuan = allGroups.first { it.name == "玄幻" && it.parentId == rootGroup.id }
+        val fanren = allGroups.first { it.id == leaf1Id }
+        assertEquals(xuanhuan.id, fanren.parentId)
+
+        val f1 = File(context.cacheDir, "n1_${System.currentTimeMillis()}.txt").apply { writeText("第1章 仙界\n内容。\n") }
+        val f2 = File(context.cacheDir, "n2_${System.currentTimeMillis()}.txt").apply { writeText("第1章 黑暗森林\n内容。\n") }
+        try {
+            val r1 = importer.importFromLocalFile(f1, targetGroupId = leaf1Id)
+            val r2 = importer.importFromLocalFile(f2, targetGroupId = leaf2Id)
+            assertTrue(r1 is BookImporter.ImportOutcome.Imported)
+            assertTrue(r2 is BookImporter.ImportOutcome.Imported)
+
+            val deleted = db.deleteGroupAndSubtreeBooks(rootGroup.id)
+            deleted.forEach { repo.deleteBookFiles(it) }
+            assertEquals(2, deleted.size)
+            val remainingGroups = db.getGroups().map { it.id }.toSet()
+            assertTrue(rootGroup.id !in remainingGroups)
+            assertTrue(leaf1Id !in remainingGroups)
+            assertTrue(leaf2Id !in remainingGroups)
+        } finally {
+            f1.delete()
+            f2.delete()
         }
     }
 }

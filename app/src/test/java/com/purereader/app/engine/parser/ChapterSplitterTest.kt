@@ -109,4 +109,39 @@ class ChapterSplitterTest {
             tmpUtf8.delete()
         }
     }
+
+    @Test
+    fun singlePassScanHandlesVeryLongParagraphsAndMergesPrologue() {
+        val tmpUtf8 = File.createTempFile("long_para", ".txt")
+        try {
+            val longPara = "这是一个超过一千字节的超长正文段落，用于验证单遍缓冲扫描跳过长行解码时字符计数和字节偏移依然完全精确。".repeat(30)
+            val content = buildString {
+                append("楔子 缘起\n")
+                append(longPara).append('\n')
+                append("第1章 初遇\n")
+                append(longPara).append('\n')
+                append("第2章 重逢\n")
+                append("简短结尾。\n")
+            }
+            tmpUtf8.writeText(content, Charsets.UTF_8)
+
+            val res = ChapterSplitter.splitUtf8File("b5", tmpUtf8, ReaderDatabase.BUILTIN_CHAPTER_RULES, "")
+            assertEquals(3, res.chapters.size)
+            assertEquals("楔子 缘起", res.chapters[0].title)
+            assertEquals("第1章 初遇", res.chapters[1].title)
+            assertEquals("第2章 重逢", res.chapters[2].title)
+            assertEquals(content.length.toLong(), res.totalChars)
+
+            val bytes = tmpUtf8.readBytes()
+            val ch2 = String(
+                bytes,
+                res.chapters[2].startOffset.toInt(),
+                (res.chapters[2].endOffset - res.chapters[2].startOffset).toInt(),
+                Charsets.UTF_8
+            )
+            assertEquals("第2章 重逢\n简短结尾。\n", ch2)
+        } finally {
+            tmpUtf8.delete()
+        }
+    }
 }
