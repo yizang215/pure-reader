@@ -218,6 +218,34 @@ class ReaderDatabase(context: Context) :
         db.insertWithOnConflict("books", null, book.toContentValues(), SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    fun insertBookWithChapters(book: BookEntity, chapters: List<ChapterEntity>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict("books", null, book.toContentValues(), SQLiteDatabase.CONFLICT_REPLACE)
+            db.delete("chapters", "book_id = ?", arrayOf(book.id))
+            if (chapters.isNotEmpty()) {
+                val stmt = db.compileStatement(
+                    "INSERT INTO chapters(book_id, chapter_index, title, start_offset, end_offset, char_count, level) VALUES(?, ?, ?, ?, ?, ?, ?)"
+                )
+                for (ch in chapters) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, book.id)
+                    stmt.bindLong(2, ch.chapterIndex.toLong())
+                    stmt.bindString(3, ch.title)
+                    stmt.bindLong(4, ch.startOffset)
+                    stmt.bindLong(5, ch.endOffset)
+                    stmt.bindLong(6, ch.charCount.toLong())
+                    stmt.bindLong(7, ch.level.toLong())
+                    stmt.executeInsert()
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun getAllBooks(): List<BookEntity> {
         val list = mutableListOf<BookEntity>()
         readableDatabase.rawQuery("SELECT * FROM books ORDER BY last_read_at DESC, added_at DESC", null).use { c ->
@@ -462,6 +490,37 @@ class ReaderDatabase(context: Context) :
             put("sort_order", group.sortOrder)
         }
         writableDatabase.insertWithOnConflict("book_groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun getOrCreateGroupByName(name: String): BookGroupEntity {
+        val clean = name.trim().ifBlank { "未命名文件夹" }
+        readableDatabase.rawQuery(
+            "SELECT * FROM book_groups WHERE name = ? LIMIT 1",
+            arrayOf(clean)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return BookGroupEntity(
+                    id = c.getString(c.getColumnIndexOrThrow("id")),
+                    name = c.getString(c.getColumnIndexOrThrow("name")),
+                    sortOrder = c.getInt(c.getColumnIndexOrThrow("sort_order"))
+                )
+            }
+        }
+        var nextOrder = 0
+        readableDatabase.rawQuery("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM book_groups", null).use { c ->
+            if (c.moveToFirst()) nextOrder = c.getInt(0)
+        }
+        val created = BookGroupEntity(name = clean, sortOrder = nextOrder)
+        upsertGroup(created)
+        return created
+    }
+
+    fun renameGroup(groupId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val cv = ContentValues().apply { put("name", clean) }
+        writableDatabase.update("book_groups", cv, "id = ?", arrayOf(groupId))
     }
 
     fun deleteGroup(groupId: String) {

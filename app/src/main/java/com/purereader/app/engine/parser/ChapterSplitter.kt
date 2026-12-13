@@ -178,13 +178,14 @@ object ChapterSplitter {
         BufferedInputStream(utf8File.inputStream(), 64 * 1024).use { input ->
             var lineStartByte = 0L
             var lineStartChar = 0L
+            var lineCharCount = 0L
             while (true) {
                 val b = input.read()
                 if (b == -1) {
                     if (lineBuf.size() > 0) {
                         val lineStr = lineBuf.toString(Charsets.UTF_8.name())
                         checkLineMatch(lineStr, lineStartByte, lineStartChar, regexes, hits)
-                        charPos += lineStr.length
+                        charPos += lineCharCount
                     }
                     break
                 }
@@ -192,11 +193,15 @@ object ChapterSplitter {
                 if (b == '\n'.code) {
                     val lineStr = lineBuf.toString(Charsets.UTF_8.name())
                     checkLineMatch(lineStr, lineStartByte, lineStartChar, regexes, hits)
-                    charPos += lineStr.length + 1
+                    charPos += lineCharCount + 1
                     lineBuf.reset()
+                    lineCharCount = 0L
                     lineStartByte = bytePos
                     lineStartChar = charPos
                 } else {
+                    if ((b and 0xC0) != 0x80) {
+                        lineCharCount++
+                    }
                     if (lineBuf.size() < 512) {
                         lineBuf.write(b)
                     }

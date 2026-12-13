@@ -23,6 +23,9 @@ class ReaderPreferences(context: Context) {
     private val _isGridBookshelf = MutableStateFlow(prefs.getBoolean("bookshelf_grid", true))
     val isGridBookshelf: StateFlow<Boolean> = _isGridBookshelf.asStateFlow()
 
+    private val _folderViewMode = MutableStateFlow(prefs.getBoolean("bookshelf_folder_view", true))
+    val folderViewMode: StateFlow<Boolean> = _folderViewMode.asStateFlow()
+
     private val _sortMode = MutableStateFlow(
         BookshelfSortMode.entries.firstOrNull {
             it.name == prefs.getString("bookshelf_sort", BookshelfSortMode.RECENT_READ.name)
@@ -125,6 +128,11 @@ class ReaderPreferences(context: Context) {
     fun setGridBookshelf(grid: Boolean) {
         _isGridBookshelf.value = grid
         prefs.edit().putBoolean("bookshelf_grid", grid).apply()
+    }
+
+    fun setFolderViewMode(enabled: Boolean) {
+        _folderViewMode.value = enabled
+        prefs.edit().putBoolean("bookshelf_folder_view", enabled).apply()
     }
 
     fun setSortMode(mode: BookshelfSortMode) {

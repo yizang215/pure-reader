@@ -158,6 +158,7 @@ private fun PureReaderRoot(
     var existingHashes by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val isGrid by prefs.isGridBookshelf.collectAsState()
+    val folderViewMode by prefs.folderViewMode.collectAsState()
     val sortMode by prefs.sortMode.collectAsState()
 
     fun refreshShelf() {
@@ -238,14 +239,22 @@ private fun PureReaderRoot(
                     books = books,
                     groups = groups,
                     isGrid = isGrid,
+                    folderViewMode = folderViewMode,
                     sortMode = sortMode,
                     onToggleGrid = { prefs.setGridBookshelf(!isGrid) },
+                    onToggleFolderView = { prefs.setFolderViewMode(!folderViewMode) },
                     onChangeSortMode = { prefs.setSortMode(it) },
                     onOpenBook = { b -> onSetActiveBook(b) },
                     onGoImport = { currentTab = 1 },
                     onCreateGroup = { name ->
                         scope.launch(Dispatchers.IO) {
                             db.upsertGroup(BookGroupEntity(name = name, sortOrder = groups.size))
+                            refreshShelf()
+                        }
+                    },
+                    onRenameGroup = { gid, newName ->
+                        scope.launch(Dispatchers.IO) {
+                            db.renameGroup(gid, newName)
                             refreshShelf()
                         }
                     },
@@ -284,33 +293,52 @@ private fun PureReaderRoot(
                             var okCount = 0
                             var dupCount = 0
                             var failCount = 0
+                            var firstErr: String? = null
                             for (u in uris) {
-                                when (importer.importFromUri(u)) {
+                                when (val out = importer.importFromUri(u)) {
                                     is BookImporter.ImportOutcome.Imported -> okCount++
                                     is BookImporter.ImportOutcome.Duplicate -> dupCount++
-                                    is BookImporter.ImportOutcome.Failed -> failCount++
+                                    is BookImporter.ImportOutcome.Failed -> {
+                                        failCount++
+                                        if (firstErr == null) firstErr = out.reason
+                                    }
                                 }
                             }
                             refreshShelf()
                             "导入完成：新增 $okCount 本，已存在跳过 $dupCount 本" +
-                                if (failCount > 0) "，失败 $failCount 个" else ""
+                                (if (failCount > 0) "，失败 $failCount 个（${firstErr ?: "未知错误"}）" else "")
                         }
                     },
-                    onImportLocalFiles = { files ->
+                    onImportFolderTree = { treeUri, splitSubfolders, onProgress ->
                         withContext(Dispatchers.IO) {
-                            var okCount = 0
-                            var dupCount = 0
-                            var failCount = 0
-                            for (f in files) {
-                                when (importer.importFromLocalFile(f)) {
-                                    is BookImporter.ImportOutcome.Imported -> okCount++
-                                    is BookImporter.ImportOutcome.Duplicate -> dupCount++
-                                    is BookImporter.ImportOutcome.Failed -> failCount++
+                            val res = importer.importFolderTree(treeUri, splitSubfolders) { done, total, name ->
+                                launch(Dispatchers.Main) {
+                                    onProgress(done, total, name)
                                 }
                             }
                             refreshShelf()
-                            "批量导入完成：新增 $okCount 本，重复跳过 $dupCount 本" +
-                                if (failCount > 0) "，失败 $failCount 个" else ""
+                            if (res.importedCount == 0 && res.duplicateCount == 0 && res.failedCount == 0) {
+                                "所选文件夹中未找到支持的电子书文件"
+                            } else {
+                                val folderDesc = if (res.groupNames.isNotEmpty()) {
+                                    " · 归入分类：${res.groupNames.joinToString("、")}"
+                                } else ""
+                                "整夹导入完成：新增 ${res.importedCount} 本，跳过 ${res.duplicateCount} 本" +
+                                    (if (res.failedCount > 0) "，失败 ${res.failedCount} 个（${res.firstError ?: "未知错误"}）" else "") +
+                                    folderDesc
+                            }
+                        }
+                    },
+                    onImportLocalFiles = { files, autoGroupByFolder ->
+                        withContext(Dispatchers.IO) {
+                            val res = importer.importLocalFilesWithFolderGroups(files, autoGroupByFolder)
+                            refreshShelf()
+                            val folderDesc = if (autoGroupByFolder && res.groupNames.isNotEmpty()) {
+                                " · 已建分类：${res.groupNames.joinToString("、")}"
+                            } else ""
+                            "批量导入完成：新增 ${res.importedCount} 本，重复跳过 ${res.duplicateCount} 本" +
+                                (if (res.failedCount > 0) "，失败 ${res.failedCount} 个（${res.firstError ?: "未知错误"}）" else "") +
+                                folderDesc
                         }
                     },
                     onDoneNavigateBookshelf = { currentTab = 0 }

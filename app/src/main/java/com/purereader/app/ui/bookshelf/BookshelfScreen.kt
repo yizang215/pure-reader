@@ -1,6 +1,7 @@
 package com.purereader.app.ui.bookshelf
 
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
@@ -37,6 +39,8 @@ import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Search
@@ -80,6 +84,7 @@ import com.purereader.app.data.model.BookEntity
 import com.purereader.app.data.model.BookFormat
 import com.purereader.app.data.model.BookGroupEntity
 import com.purereader.app.data.model.BookshelfSortMode
+import com.purereader.app.engine.parser.NaturalSortComparator
 import java.io.File
 import java.util.Locale
 
@@ -89,12 +94,15 @@ fun BookshelfScreen(
     books: List<BookEntity>,
     groups: List<BookGroupEntity>,
     isGrid: Boolean,
+    folderViewMode: Boolean,
     sortMode: BookshelfSortMode,
     onToggleGrid: () -> Unit,
+    onToggleFolderView: () -> Unit,
     onChangeSortMode: (BookshelfSortMode) -> Unit,
     onOpenBook: (BookEntity) -> Unit,
     onGoImport: () -> Unit,
     onCreateGroup: (String) -> Unit,
+    onRenameGroup: (String, String) -> Unit,
     onDeleteGroup: (String) -> Unit,
     onMoveBooksToGroup: (List<String>, String) -> Unit,
     onRenameBook: (BookEntity, String, String) -> Unit,
@@ -110,10 +118,24 @@ fun BookshelfScreen(
 
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     var newGroupName by remember { mutableStateOf("") }
+    var renameGroupTarget by remember { mutableStateOf<BookGroupEntity?>(null) }
 
     var showMoveGroupDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf<BookEntity?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    fun sortBooks(list: List<BookEntity>): List<BookEntity> = when (sortMode) {
+        BookshelfSortMode.RECENT_READ -> list.sortedWith { a, b ->
+            val cmpRead = b.lastReadAt.compareTo(a.lastReadAt)
+            if (cmpRead != 0) cmpRead
+            else NaturalSortComparator.compare(a.title, b.title)
+        }
+        BookshelfSortMode.ADDED_TIME -> list.sortedByDescending { it.addedAt }
+        BookshelfSortMode.TITLE -> list.sortedWith { a, b ->
+            NaturalSortComparator.compare(a.title, b.title)
+        }
+        BookshelfSortMode.PROGRESS -> list.sortedByDescending { it.progressPercent }
+    }
 
     val filteredBooks = remember(books, selectedGroupId, searchQuery, sortMode) {
         val byGroup = when (selectedGroupId) {
@@ -127,13 +149,37 @@ fun BookshelfScreen(
                 it.title.lowercase().contains(q) || it.author.lowercase().contains(q)
             }
         }
-        when (sortMode) {
-            BookshelfSortMode.RECENT_READ -> byQuery.sortedWith(
-                compareByDescending<BookEntity> { it.lastReadAt }.thenByDescending { it.addedAt }
-            )
-            BookshelfSortMode.ADDED_TIME -> byQuery.sortedByDescending { it.addedAt }
-            BookshelfSortMode.TITLE -> byQuery.sortedBy { it.title.lowercase() }
-            BookshelfSortMode.PROGRESS -> byQuery.sortedByDescending { it.progressPercent }
+        sortBooks(byQuery)
+    }
+
+    val folderEntries = remember(books, groups, sortMode) {
+        groups.mapNotNull { g ->
+            val memberBooks = sortBooks(books.filter { it.groupId == g.id })
+            if (memberBooks.isEmpty()) null else g to memberBooks
+        }
+    }
+    val ungroupedBooks = remember(books, sortMode) {
+        sortBooks(books.filter { it.groupId.isBlank() })
+    }
+    val showFolderDeck = folderViewMode &&
+        selectedGroupId == "__ALL__" &&
+        searchQuery.isBlank() &&
+        !multiSelectMode &&
+        folderEntries.isNotEmpty()
+
+    val currentActiveGroup = remember(groups, selectedGroupId) {
+        groups.firstOrNull { it.id == selectedGroupId }
+    }
+
+    BackHandler(enabled = multiSelectMode || selectedGroupId != "__ALL__") {
+        when {
+            multiSelectMode -> {
+                multiSelectMode = false
+                selectedBookIds = emptySet()
+            }
+            selectedGroupId != "__ALL__" -> {
+                selectedGroupId = "__ALL__"
+            }
         }
     }
 
@@ -200,6 +246,13 @@ fun BookshelfScreen(
                     actions = {
                         IconButton(onClick = { searchVisible = !searchVisible }) {
                             Icon(Icons.Outlined.Search, contentDescription = "搜索书架")
+                        }
+                        IconButton(onClick = onToggleFolderView) {
+                            Icon(
+                                if (folderViewMode) Icons.Outlined.FolderOpen else Icons.Outlined.Folder,
+                                contentDescription = if (folderViewMode) "切换平铺视图" else "切换文件夹视图",
+                                tint = if (folderViewMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
                         }
                         IconButton(onClick = onToggleGrid) {
                             Icon(
@@ -303,6 +356,57 @@ fun BookshelfScreen(
                 }
             }
 
+            if (currentActiveGroup != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = { selectedGroupId = "__ALL__" },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回全部书架", modifier = Modifier.size(18.dp))
+                        }
+                        Icon(
+                            Icons.Outlined.FolderOpen,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "${currentActiveGroup.name} · ${filteredBooks.size} 本",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { renameGroupTarget = currentActiveGroup },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = "重命名文件夹", modifier = Modifier.size(18.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                onDeleteGroup(currentActiveGroup.id)
+                                selectedGroupId = "__ALL__"
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "解散文件夹", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
             if (filteredBooks.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -345,24 +449,54 @@ fun BookshelfScreen(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(filteredBooks, key = { it.id }) { book ->
-                        val selected = book.id in selectedBookIds
-                        BookGridCard(
-                            book = book,
-                            multiSelectMode = multiSelectMode,
-                            selected = selected,
-                            onClick = {
-                                if (multiSelectMode) {
-                                    selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
-                                } else {
-                                    onOpenBook(book)
+                    if (showFolderDeck) {
+                        items(folderEntries, key = { "folder_${it.first.id}" }) { (group, memberBooks) ->
+                            FolderGridCard(
+                                group = group,
+                                books = memberBooks,
+                                onClick = { selectedGroupId = group.id },
+                                onLongClick = { renameGroupTarget = group }
+                            )
+                        }
+                        items(ungroupedBooks, key = { it.id }) { book ->
+                            val selected = book.id in selectedBookIds
+                            BookGridCard(
+                                book = book,
+                                multiSelectMode = multiSelectMode,
+                                selected = selected,
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
+                                    } else {
+                                        onOpenBook(book)
+                                    }
+                                },
+                                onLongClick = {
+                                    multiSelectMode = true
+                                    selectedBookIds = selectedBookIds + book.id
                                 }
-                            },
-                            onLongClick = {
-                                multiSelectMode = true
-                                selectedBookIds = selectedBookIds + book.id
-                            }
-                        )
+                            )
+                        }
+                    } else {
+                        items(filteredBooks, key = { it.id }) { book ->
+                            val selected = book.id in selectedBookIds
+                            BookGridCard(
+                                book = book,
+                                multiSelectMode = multiSelectMode,
+                                selected = selected,
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
+                                    } else {
+                                        onOpenBook(book)
+                                    }
+                                },
+                                onLongClick = {
+                                    multiSelectMode = true
+                                    selectedBookIds = selectedBookIds + book.id
+                                }
+                            )
+                        }
                     }
                 }
             } else {
@@ -371,24 +505,54 @@ fun BookshelfScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(filteredBooks, key = { it.id }) { book ->
-                        val selected = book.id in selectedBookIds
-                        BookListCard(
-                            book = book,
-                            multiSelectMode = multiSelectMode,
-                            selected = selected,
-                            onClick = {
-                                if (multiSelectMode) {
-                                    selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
-                                } else {
-                                    onOpenBook(book)
+                    if (showFolderDeck) {
+                        items(folderEntries, key = { "folder_list_${it.first.id}" }) { (group, memberBooks) ->
+                            FolderListCard(
+                                group = group,
+                                books = memberBooks,
+                                onClick = { selectedGroupId = group.id },
+                                onLongClick = { renameGroupTarget = group }
+                            )
+                        }
+                        items(ungroupedBooks, key = { it.id }) { book ->
+                            val selected = book.id in selectedBookIds
+                            BookListCard(
+                                book = book,
+                                multiSelectMode = multiSelectMode,
+                                selected = selected,
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
+                                    } else {
+                                        onOpenBook(book)
+                                    }
+                                },
+                                onLongClick = {
+                                    multiSelectMode = true
+                                    selectedBookIds = selectedBookIds + book.id
                                 }
-                            },
-                            onLongClick = {
-                                multiSelectMode = true
-                                selectedBookIds = selectedBookIds + book.id
-                            }
-                        )
+                            )
+                        }
+                    } else {
+                        items(filteredBooks, key = { it.id }) { book ->
+                            val selected = book.id in selectedBookIds
+                            BookListCard(
+                                book = book,
+                                multiSelectMode = multiSelectMode,
+                                selected = selected,
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
+                                    } else {
+                                        onOpenBook(book)
+                                    }
+                                },
+                                onLongClick = {
+                                    multiSelectMode = true
+                                    selectedBookIds = selectedBookIds + book.id
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -541,6 +705,206 @@ fun BookshelfScreen(
                 TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
             }
         )
+    }
+
+    renameGroupTarget?.let { targetGroup ->
+        var groupNameInput by remember(targetGroup.id) { mutableStateOf(targetGroup.name) }
+        AlertDialog(
+            onDismissRequest = { renameGroupTarget = null },
+            title = { Text("管理书架文件夹") },
+            text = {
+                OutlinedTextField(
+                    value = groupNameInput,
+                    onValueChange = { groupNameInput = it },
+                    label = { Text("文件夹名称") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = groupNameInput.isNotBlank(),
+                    onClick = {
+                        onRenameGroup(targetGroup.id, groupNameInput.trim())
+                        renameGroupTarget = null
+                    }
+                ) { Text("保存名称") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        onDeleteGroup(targetGroup.id)
+                        if (selectedGroupId == targetGroup.id) selectedGroupId = "__ALL__"
+                        renameGroupTarget = null
+                    }) {
+                        Text("解散分类", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { renameGroupTarget = null }) { Text("取消") }
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FolderGridCard(
+    group: BookGroupEntity,
+    books: List<BookEntity>,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val previews = books.take(4)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(2.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.72f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                .padding(7.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                for (rowIdx in 0 until 2) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        for (colIdx in 0 until 2) {
+                            val b = previews.getOrNull(rowIdx * 2 + colIdx)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(
+                                        if (b != null) Color(b.coverColor)
+                                        else MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
+                                    )
+                            ) {
+                                if (b != null) {
+                                    Text(
+                                        text = b.title,
+                                        color = Color(0xFFF7F4EC),
+                                        fontSize = 7.sp,
+                                        lineHeight = 9.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(2.dp)
+            ) {
+                Text(
+                    text = "${books.size}本",
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Outlined.Folder,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = group.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = "文件夹 · 共 ${books.size} 部",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FolderListCard(
+    group: BookGroupEntity,
+    books: List<BookEntity>,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        tonalElevation = 2.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.size(56.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Outlined.FolderOpen,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = group.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(4.dp))
+                val sampleNames = books.take(3).joinToString("、") { it.title }
+                Text(
+                    text = "共 ${books.size} 本 · $sampleNames",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
