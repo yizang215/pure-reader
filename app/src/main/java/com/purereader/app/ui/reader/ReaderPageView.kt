@@ -21,6 +21,7 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.animation.DecelerateInterpolator
 import android.widget.Scroller
+import androidx.core.view.WindowInsetsCompat
 import com.purereader.app.data.model.PageTurnMode
 import com.purereader.app.data.model.ReaderConfig
 import com.purereader.app.data.model.TapMode
@@ -90,38 +91,50 @@ class ReaderPageView(context: Context) : View(context) {
     private var lastContentW = -1
     private var lastContentH = -1
     private var stableCutoutTopPx = 0
+    private var stableStatusBarTopPx = 0
+    private var stableNavBarBottomPx = 0
     private var hasRenderedValidPage = false
     private var lastDrawnBgColor = 0
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        refreshStableCutout(rootWindowInsets)
+        refreshStableInsets(rootWindowInsets)
     }
 
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
-        refreshStableCutout(insets)
+        refreshStableInsets(insets)
         return super.onApplyWindowInsets(insets)
     }
 
-    private fun refreshStableCutout(insets: WindowInsets?) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && insets != null) {
-            val cutoutTop = insets.displayCutout?.safeInsetTop ?: 0
-            if (cutoutTop > stableCutoutTopPx) {
-                stableCutoutTopPx = cutoutTop
-                currDirty = true
-                altDirty = true
-                if (width > 0 && height > 0) {
-                    val (cw, ch) = computeContentMetrics(config, width, height)
-                    if (cw != lastContentW || ch != lastContentH) {
-                        lastContentW = cw
-                        lastContentH = ch
-                        onViewportChanged?.invoke(cw, ch)
-                    }
-                    invalidate()
+    private fun refreshStableInsets(insets: WindowInsets?) {
+        if (insets == null) return
+        val compat = WindowInsetsCompat.toWindowInsetsCompat(insets, this)
+        val cutoutTop = compat.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.displayCutout()).top
+        val statusTop = compat.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars()).top
+        val navBottom = compat.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars()).bottom
+        if (cutoutTop != stableCutoutTopPx || statusTop != stableStatusBarTopPx || navBottom != stableNavBarBottomPx) {
+            stableCutoutTopPx = cutoutTop
+            stableStatusBarTopPx = statusTop
+            stableNavBarBottomPx = navBottom
+            currDirty = true
+            altDirty = true
+            if (width > 0 && height > 0) {
+                val (cw, ch) = computeContentMetrics(config, width, height)
+                if (cw != lastContentW || ch != lastContentH) {
+                    lastContentW = cw
+                    lastContentH = ch
+                    onViewportChanged?.invoke(cw, ch)
                 }
+                invalidate()
             }
         }
     }
+
+    private fun topSafeInsetPx(cfg: ReaderConfig): Int =
+        if (cfg.fullScreenImmersive) stableCutoutTopPx else maxOf(stableCutoutTopPx, stableStatusBarTopPx)
+
+    private fun bottomSafeInsetPx(cfg: ReaderConfig): Int =
+        if (cfg.fullScreenImmersive) 0 else stableNavBarBottomPx
 
     fun updateState(
         config: ReaderConfig,
@@ -161,8 +174,10 @@ class ReaderPageView(context: Context) : View(context) {
         val padH = (cfg.marginHorizontalDp * d).toInt()
         val headerReserve = if (cfg.showHeaderFooter) (24 * d).toInt() else 0
         val footerReserve = if (cfg.showHeaderFooter) (24 * d).toInt() else 0
-        val padT = stableCutoutTopPx + (cfg.marginTopDp * d).toInt() + headerReserve
-        val padB = (cfg.marginBottomDp * d).toInt() + footerReserve
+        val topSafe = topSafeInsetPx(cfg)
+        val bottomSafe = bottomSafeInsetPx(cfg)
+        val padT = topSafe + (cfg.marginTopDp * d).toInt() + headerReserve
+        val padB = bottomSafe + (cfg.marginBottomDp * d).toInt() + footerReserve
         return (w - padH * 2).coerceAtLeast(32) to (h - padT - padB).coerceAtLeast(32)
     }
 
@@ -239,19 +254,21 @@ class ReaderPageView(context: Context) : View(context) {
         val padH = config.marginHorizontalDp * d
         val headerReserve = if (config.showHeaderFooter) 24f * d else 0f
         val footerReserve = if (config.showHeaderFooter) 24f * d else 0f
-        val padT = stableCutoutTopPx + config.marginTopDp * d + headerReserve
-        val padB = config.marginBottomDp * d + footerReserve
+        val topSafe = topSafeInsetPx(config)
+        val bottomSafe = bottomSafeInsetPx(config)
+        val padT = topSafe + config.marginTopDp * d + headerReserve
+        val padB = bottomSafe + config.marginBottomDp * d + footerReserve
         val contentW = (width - padH * 2f).coerceAtLeast(32f)
 
         // 页眉 & 页脚
         if (config.showHeaderFooter) {
             metaPaint.color = subColor
             metaPaint.textSize = 11.5f * resources.displayMetrics.scaledDensity
-            val headerY = (stableCutoutTopPx + config.marginTopDp * d * 0.55f + 13f * d).coerceAtLeast(stableCutoutTopPx + 16f * d)
+            val headerY = (topSafe + config.marginTopDp * d * 0.55f + 13f * d).coerceAtLeast(topSafe + 16f * d)
             val truncatedHeader = ellipsizeText(data.headerTitle, metaPaint, contentW)
             canvas.drawText(truncatedHeader, padH, headerY, metaPaint)
 
-            val footerY = height - (config.marginBottomDp * d * 0.45f).coerceAtLeast(10f * d)
+            val footerY = height - bottomSafe - (config.marginBottomDp * d * 0.45f).coerceAtLeast(10f * d)
             val batteryPct = getBatteryPercentage()
             val timeStr = timeFormat.format(Date())
             val leftFooter = if (batteryPct >= 0) "$timeStr · 电量 $batteryPct%" else timeStr

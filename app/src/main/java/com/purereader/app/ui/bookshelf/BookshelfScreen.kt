@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -74,10 +75,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -127,11 +130,15 @@ private object CoverBitmapCache {
 fun BookshelfScreen(
     books: List<BookEntity>,
     groups: List<BookGroupEntity>,
+    selectedGroupId: String,
+    shelfLoaded: Boolean,
+    scrollPositions: MutableMap<String, Pair<Int, Int>>,
     isGrid: Boolean,
     folderViewMode: Boolean,
     sortMode: BookshelfSortMode,
     isBusyOperating: Boolean,
     busyMessage: String,
+    onSelectGroupId: (String) -> Unit,
     onToggleGrid: () -> Unit,
     onToggleFolderView: () -> Unit,
     onChangeSortMode: (BookshelfSortMode) -> Unit,
@@ -147,7 +154,6 @@ fun BookshelfScreen(
 ) {
     var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var selectedGroupId by remember { mutableStateOf("__ALL__") } // __ALL__, __UNGROUPED__, or groupId
     var sortMenuOpen by remember { mutableStateOf(false) }
 
     var multiSelectMode by remember { mutableStateOf(false) }
@@ -161,8 +167,39 @@ fun BookshelfScreen(
     var showRenameDialog by remember { mutableStateOf<BookEntity?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
-    val gridState = rememberLazyGridState()
-    val listState = rememberLazyListState()
+    val initialPos = remember { scrollPositions[selectedGroupId] ?: (0 to 0) }
+    val gridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = initialPos.first,
+        initialFirstVisibleItemScrollOffset = initialPos.second
+    )
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialPos.first,
+        initialFirstVisibleItemScrollOffset = initialPos.second
+    )
+    val latestGroupId by rememberUpdatedState(selectedGroupId)
+    val latestIsGrid by rememberUpdatedState(isGrid)
+
+    fun saveCurrentScroll() {
+        val pos = if (latestIsGrid) {
+            gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+        } else {
+            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }
+        scrollPositions[latestGroupId] = pos
+    }
+
+    fun navigateToGroup(targetId: String) {
+        if (targetId != selectedGroupId) {
+            saveCurrentScroll()
+            onSelectGroupId(targetId)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            saveCurrentScroll()
+        }
+    }
 
     fun sortBooks(list: List<BookEntity>): List<BookEntity> = when (sortMode) {
         BookshelfSortMode.RECENT_READ -> list.sortedWith { a, b ->
@@ -190,9 +227,9 @@ fun BookshelfScreen(
     }
 
     // 若当前选中的文件夹被外部删除/解散，安全回退到顶层
-    LaunchedEffect(groups, selectedGroupId) {
-        if (selectedGroupId != "__ALL__" && selectedGroupId != "__UNGROUPED__" && selectedGroupId !in groupMap) {
-            selectedGroupId = "__ALL__"
+    LaunchedEffect(shelfLoaded, groups, selectedGroupId) {
+        if (shelfLoaded && selectedGroupId != "__ALL__" && selectedGroupId != "__UNGROUPED__" && selectedGroupId !in groupMap) {
+            navigateToGroup("__ALL__")
         }
     }
 
@@ -307,9 +344,27 @@ fun BookshelfScreen(
         base
     }
 
-    // 切换目录/视图模式时回到顶部，避免停留在空白位置
+    // 切换目录/视图模式/搜索词时恢复或回到顶部，从阅读器返回时不重置已有滚动位置
+    var prevScrollKey by remember { mutableStateOf(Triple(selectedGroupId, folderViewMode, searchQuery)) }
+    var prevGridFlag by remember { mutableStateOf(isGrid) }
     LaunchedEffect(selectedGroupId, isGrid, folderViewMode, searchQuery) {
-        if (isGrid) gridState.scrollToItem(0) else listState.scrollToItem(0)
+        val curKey = Triple(selectedGroupId, folderViewMode, searchQuery)
+        if (curKey != prevScrollKey || isGrid != prevGridFlag) {
+            val targetPos = if (curKey.first == prevScrollKey.first && curKey.second == prevScrollKey.second && curKey.third != prevScrollKey.third) {
+                0 to 0
+            } else if (curKey.second != prevScrollKey.second) {
+                0 to 0
+            } else {
+                scrollPositions[selectedGroupId] ?: (0 to 0)
+            }
+            prevScrollKey = curKey
+            prevGridFlag = isGrid
+            if (isGrid) {
+                gridState.scrollToItem(targetPos.first, targetPos.second)
+            } else {
+                listState.scrollToItem(targetPos.first, targetPos.second)
+            }
+        }
     }
 
     BackHandler(enabled = multiSelectMode || selectedGroupId != "__ALL__") {
@@ -319,15 +374,16 @@ fun BookshelfScreen(
                 selectedBookIds = emptySet()
             }
             currentActiveGroup != null -> {
-                selectedGroupId = currentActiveGroup.parentId.ifBlank { "__ALL__" }
+                navigateToGroup(currentActiveGroup.parentId.ifBlank { "__ALL__" })
             }
             else -> {
-                selectedGroupId = "__ALL__"
+                navigateToGroup("__ALL__")
             }
         }
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             if (multiSelectMode) {
                 TopAppBar(
@@ -488,14 +544,14 @@ fun BookshelfScreen(
                 item(key = "__ALL__") {
                     FilterChip(
                         selected = selectedGroupId == "__ALL__",
-                        onClick = { selectedGroupId = "__ALL__" },
+                        onClick = { navigateToGroup("__ALL__") },
                         label = { Text("全部 (${books.size})") }
                     )
                 }
                 item(key = "__UNGROUPED__") {
                     FilterChip(
                         selected = selectedGroupId == "__UNGROUPED__",
-                        onClick = { selectedGroupId = "__UNGROUPED__" },
+                        onClick = { navigateToGroup("__UNGROUPED__") },
                         label = { Text("未分组 ($ungroupedCount)") }
                     )
                 }
@@ -504,7 +560,7 @@ fun BookshelfScreen(
                     val isAncestorOrSelf = breadcrumbs.any { it.id == g.id }
                     FilterChip(
                         selected = isAncestorOrSelf,
-                        onClick = { selectedGroupId = g.id },
+                        onClick = { navigateToGroup(g.id) },
                         label = { Text("${g.name} ($cnt)") }
                     )
                 }
@@ -536,7 +592,7 @@ fun BookshelfScreen(
                     ) {
                         IconButton(
                             onClick = {
-                                selectedGroupId = currentActiveGroup.parentId.ifBlank { "__ALL__" }
+                                navigateToGroup(currentActiveGroup.parentId.ifBlank { "__ALL__" })
                             },
                             modifier = Modifier.size(32.dp)
                         ) {
@@ -558,7 +614,7 @@ fun BookshelfScreen(
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
-                                    .clickable { selectedGroupId = "__ALL__" }
+                                    .clickable { navigateToGroup("__ALL__") }
                                     .padding(horizontal = 4.dp, vertical = 2.dp)
                             )
                             breadcrumbs.forEachIndexed { idx, crumb ->
@@ -577,7 +633,7 @@ fun BookshelfScreen(
                                     else MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
-                                        .clickable(enabled = !isLast) { selectedGroupId = crumb.id }
+                                        .clickable(enabled = !isLast) { navigateToGroup(crumb.id) }
                                         .padding(horizontal = 4.dp, vertical = 2.dp)
                                 )
                             }
@@ -647,7 +703,7 @@ fun BookshelfScreen(
                             group = group,
                             books = subBooks,
                             subfolderCount = subtreeSubfolderCountCache[group.id] ?: 0,
-                            onClick = { selectedGroupId = group.id },
+                            onClick = { navigateToGroup(group.id) },
                             onLongClick = { manageGroupTarget = group }
                         )
                     }
@@ -661,6 +717,7 @@ fun BookshelfScreen(
                                 if (multiSelectMode) {
                                     selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
                                 } else {
+                                    saveCurrentScroll()
                                     onOpenBook(book)
                                 }
                             },
@@ -694,7 +751,7 @@ fun BookshelfScreen(
                             group = group,
                             books = subBooks,
                             subfolderCount = subtreeSubfolderCountCache[group.id] ?: 0,
-                            onClick = { selectedGroupId = group.id },
+                            onClick = { navigateToGroup(group.id) },
                             onLongClick = { manageGroupTarget = group }
                         )
                     }
@@ -708,6 +765,7 @@ fun BookshelfScreen(
                                 if (multiSelectMode) {
                                     selectedBookIds = if (selected) selectedBookIds - book.id else selectedBookIds + book.id
                                 } else {
+                                    saveCurrentScroll()
                                     onOpenBook(book)
                                 }
                             },
@@ -902,7 +960,7 @@ fun BookshelfScreen(
                         onClick = {
                             onDeleteGroupKeepBooks(targetGroup.id)
                             if (selectedGroupId == targetGroup.id) {
-                                selectedGroupId = targetGroup.parentId.ifBlank { "__ALL__" }
+                                navigateToGroup(targetGroup.parentId.ifBlank { "__ALL__" })
                             }
                             manageGroupTarget = null
                         },
@@ -926,7 +984,7 @@ fun BookshelfScreen(
                             onClick = {
                                 onDeleteGroupWithBooks(targetGroup.id)
                                 if (selectedGroupId == targetGroup.id) {
-                                    selectedGroupId = targetGroup.parentId.ifBlank { "__ALL__" }
+                                    navigateToGroup(targetGroup.parentId.ifBlank { "__ALL__" })
                                 }
                                 manageGroupTarget = null
                             },

@@ -24,9 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -85,6 +83,7 @@ fun PdfReaderScreen(
     onExit: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val safeBars = rememberStableSystemBarPadding()
     var pageIndex by remember(book.id) { mutableIntStateOf(book.currentPdfPage.coerceAtLeast(0)) }
     var totalPages by remember(book.id) { mutableIntStateOf(book.totalPdfPages.coerceAtLeast(1)) }
     var pageBitmap by remember(book.id) { mutableStateOf<Bitmap?>(null) }
@@ -254,7 +253,7 @@ fun PdfReaderScreen(
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
+                .padding(bottom = safeBars.bottom)
                 .padding(12.dp)
         ) {
             Text(
@@ -275,7 +274,7 @@ fun PdfReaderScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .statusBarsPadding()
+                            .padding(top = safeBars.top)
                             .padding(horizontal = 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -338,7 +337,7 @@ fun PdfReaderScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding()
+                            .padding(bottom = safeBars.bottom)
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         var dragVal by remember(pageIndex) { mutableFloatStateOf(pageIndex.toFloat()) }

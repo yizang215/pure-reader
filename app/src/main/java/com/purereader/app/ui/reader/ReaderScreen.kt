@@ -19,6 +19,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,8 +33,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -160,6 +159,8 @@ fun ReaderScreen(
     val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
     val config by prefs.config.collectAsState()
+    val isSystemDark = isSystemInDarkTheme()
+    val safeBars = rememberStableSystemBarPadding()
 
     var currentBook by remember(book.id) { mutableStateOf(book) }
     var chapters by remember(book.id) { mutableStateOf<List<ChapterEntity>>(emptyList()) }
@@ -237,7 +238,7 @@ fun ReaderScreen(
     }
 
     // 窗口属性拆分：B) 仅切换 Edge-to-Edge 系统栏显隐与图标深浅色（不改变视口大小）
-    DisposableEffect(config.fullScreenImmersive, hudVisible, config.isDarkTheme) {
+    DisposableEffect(config.fullScreenImmersive, hudVisible, config.isDarkTheme, isSystemDark) {
         val win = activity?.window
         if (win != null) {
             val controller = WindowCompat.getInsetsController(win, win.decorView)
@@ -247,8 +248,9 @@ fun ReaderScreen(
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
-            controller.isAppearanceLightStatusBars = !config.isDarkTheme
-            controller.isAppearanceLightNavigationBars = !config.isDarkTheme
+            val useDarkBackground = if (hudVisible) isSystemDark else config.isDarkTheme
+            controller.isAppearanceLightStatusBars = !useDarkBackground
+            controller.isAppearanceLightNavigationBars = !useDarkBackground
         }
         onDispose { }
     }
@@ -705,7 +707,7 @@ fun ReaderScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
-                            .statusBarsPadding()
+                            .padding(top = safeBars.top)
                             .padding(horizontal = config.marginHorizontalDp.dp, vertical = 6.dp)
                     )
                 }
@@ -716,7 +718,7 @@ fun ReaderScreen(
                         start = config.marginHorizontalDp.dp,
                         end = config.marginHorizontalDp.dp,
                         top = 10.dp,
-                        bottom = 48.dp
+                        bottom = 48.dp + safeBars.bottom
                     ),
                     modifier = Modifier.weight(1f)
                 ) {
@@ -824,7 +826,7 @@ fun ReaderScreen(
                 shadowElevation = 6.dp,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
+                    .padding(bottom = safeBars.bottom)
                     .padding(bottom = 20.dp, start = 20.dp, end = 20.dp)
             ) {
                 Row(
@@ -864,7 +866,7 @@ fun ReaderScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .statusBarsPadding()
+                            .padding(top = safeBars.top)
                             .padding(horizontal = 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -920,7 +922,7 @@ fun ReaderScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding()
+                            .padding(bottom = safeBars.bottom)
                     ) {
                         // 子面板内容区
                         when (activePanel) {

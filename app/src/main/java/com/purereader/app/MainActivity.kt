@@ -13,6 +13,7 @@ import androidx.core.view.WindowCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -30,9 +31,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
@@ -173,7 +176,10 @@ private fun PureReaderRoot(
     onRequestReload: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var currentTab by remember { mutableIntStateOf(0) } // 0=书架, 1=导入, 2=设置
+    var currentTab by rememberSaveable { mutableIntStateOf(0) } // 0=书架, 1=导入, 2=设置
+    var selectedGroupId by rememberSaveable { mutableStateOf("__ALL__") }
+    var shelfLoaded by remember { mutableStateOf(false) }
+    val shelfScrollPositions = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
 
     var books by remember { mutableStateOf<List<BookEntity>>(emptyList()) }
     var groups by remember { mutableStateOf<List<BookGroupEntity>>(emptyList()) }
@@ -200,8 +206,19 @@ private fun PureReaderRoot(
                 books = b
                 groups = g
                 existingHashes = h
+                shelfLoaded = true
             }
         }
+    }
+
+    fun exitReader(exitedBook: BookEntity) {
+        val bookGroupId = exitedBook.groupId
+        if (bookGroupId.isNotBlank() && (!shelfLoaded || groups.any { it.id == bookGroupId })) {
+            selectedGroupId = bookGroupId
+        }
+        currentTab = 0
+        onSetActiveBook(null)
+        refreshShelf()
     }
 
     LaunchedEffect(reloadTrigger, activeBook) {
@@ -214,10 +231,7 @@ private fun PureReaderRoot(
                 book = activeBook,
                 db = db,
                 volumeTurnEvents = volumeTurnEvents,
-                onExit = {
-                    onSetActiveBook(null)
-                    refreshShelf()
-                }
+                onExit = { exitReader(activeBook) }
             )
         } else {
             ReaderScreen(
@@ -226,16 +240,14 @@ private fun PureReaderRoot(
                 prefs = prefs,
                 repo = repo,
                 volumeTurnEvents = volumeTurnEvents,
-                onExit = {
-                    onSetActiveBook(null)
-                    refreshShelf()
-                }
+                onExit = { exitReader(activeBook) }
             )
         }
         return
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
@@ -268,11 +280,15 @@ private fun PureReaderRoot(
                 0 -> BookshelfScreen(
                     books = books,
                     groups = groups,
+                    selectedGroupId = selectedGroupId,
+                    shelfLoaded = shelfLoaded,
+                    scrollPositions = shelfScrollPositions,
                     isGrid = isGrid,
                     folderViewMode = folderViewMode,
                     sortMode = sortMode,
                     isBusyOperating = isShelfBusy || isImporting,
                     busyMessage = if (isShelfBusy) shelfBusyMessage else importProgressText,
+                    onSelectGroupId = { selectedGroupId = it },
                     onToggleGrid = { prefs.setGridBookshelf(!isGrid) },
                     onToggleFolderView = { prefs.setFolderViewMode(!folderViewMode) },
                     onChangeSortMode = { prefs.setSortMode(it) },
